@@ -9,6 +9,8 @@ import { assessFile, prepareUpload } from '../../lib/photo-qc.js';
 //   /admin/import/new        选学科、传照片（当场质检：拍坏的不让传）、预估确认、开始
 //   /admin/import/:jobId     进度（后台排队识别，关了页面也继续）；识别完就是逐页核对
 // 照片在浏览器里压成 JPEG（长边 2400，用户 2026-11-10 定），一张张传进任务；服务端只在排队那几分钟暂存，识别完就删。
+// Word（.docx）、Excel（.xlsx）在浏览器里读成一段一段的文字（worker/src/import/doc-text.js），一段算一页传上去，
+// 不用识别、直接拆题；原件不上传（2026-12，用户要的）。
 
 const MAX_PAGES = 50;        // 一次最多 50 页（用户 2026-11-10 定）
 const UPLOAD_LONG = 2400;    // 压缩尺寸（用户 2026-11-10 定）
@@ -16,11 +18,18 @@ const BUSY = ['待识别', '识别中', '拆题中'];
 const yuan = (x) => (x == null ? '—' : `${Number(x).toFixed(2)} 元`);
 const QC_BADGE = { ok: ['ok', '清楚'], yellow: ['warn', '注意'], red: ['danger', '要重拍'] };
 
-// 预估：每页输入 ≈ 图片 tokens（按 28×28 一块估）+ 提示词，输出 ≈ 1500；拆题另算（单价看「文字解析 AI」）
+const isDocFile = (f) => /\.(docx|xlsx|doc|xls|wps|et)$/i.test(f.name || '')
+  || /officedocument|msword|ms-excel/.test(f.type || '');
+const pagesOf = (it) => (it.doc ? it.doc.pages.length : 1);
+const DOC_NAME = { docx: 'Word 文档', xlsx: 'Excel 表格' };
+
+// 预估：每页输入 ≈ 图片 tokens（按 28×28 一块估）+ 提示词，输出 ≈ 1500；拆题另算（单价看「文字解析 AI」）。
+// Word / Excel 不用识别，不算进来
 function estimate(items, price) {
   if (!price || price.priceInPerM == null || price.priceOutPerM == null) return null;
   let total = 0;
   for (const it of items) {
+    if (it.doc) continue;
     const s = Math.min(1, UPLOAD_LONG / Math.max(it.w || 1, it.h || 1));
     const tin = Math.ceil(((it.w || 1000) * s) / 28) * Math.ceil(((it.h || 1400) * s) / 28) + 300;
     total += (tin * Number(price.priceInPerM) + 1500 * Number(price.priceOutPerM)) / 1e6;
@@ -67,7 +76,22 @@ export function ImportNew() {
     const msgs = [];
     // PDF 在浏览器里拆成每页一张图（拍板 6），之后和照片一样质检、上传
     const files = [];
+    const docs = [];
     for (const f of all) {
+      if (isDocFile(f)) {
+        // Word / Excel：在浏览器里读成一段段文字，不用识别
+        setBusy(`正在读「${f.name}」…`);
+        try {
+          const { documentPages } = await import('../../../../worker/src/import/doc-text.js');
+          const r = await documentPages(f.name, new Uint8Array(await f.arrayBuffer()));
+          docs.push({ key: `${f.name}-${f.size}-${Math.random()}`, name: f.name, doc: r,
+            qc: { level: r.warnings.length ? 'yellow' : 'ok', problems: r.warnings.map((w, i) => ({ level: 'yellow', rule: `doc-${i}`, message: w })) } });
+        } catch (e) {
+          msgs.push(String(e.message || e).slice(0, 160));
+        }
+        setBusy('');
+        continue;
+      }
       if (isPdf(f)) {
         setBusy(`正在拆 PDF「${f.name}」…`);
         try {
@@ -81,11 +105,17 @@ export function ImportNew() {
         setBusy('');
       } else if ((f.type || '').startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name)) files.push(f);
     }
-    const room = Math.max(0, MAX_PAGES - itemsRef.current.length);
-    if (files.length + all.filter(isPdf).length < all.length) msgs.push('不是图片、也不是 PDF 的文件没加');
+    let room = Math.max(0, MAX_PAGES - itemsRef.current.reduce((n, it) => n + pagesOf(it), 0));
+    if (files.length + all.filter(isPdf).length + all.filter(isDocFile).length < all.length) msgs.push('不是图片、PDF、Word、Excel 的文件没加');
+    const docsIn = [];
+    for (const d of docs) {
+      if (d.doc.pages.length > room) { msgs.push(`「${d.name}」分成 ${d.doc.pages.length} 段，加上已选的超过 ${MAX_PAGES} 页了，没加（可以分两次导入）`); continue; }
+      docsIn.push(d);
+      room -= d.doc.pages.length;
+    }
     if (files.length > room) msgs.push(`一次最多 ${MAX_PAGES} 页，多出来的 ${files.length - room} 张没加`);
     const added = files.slice(0, room).map((f) => ({ key: `${f.name}-${f.size}-${Math.random()}`, file: f, name: f.name, url: URL.createObjectURL(f), qc: null }));
-    commit([...itemsRef.current, ...added]);
+    commit([...itemsRef.current, ...docsIn, ...added]);
     setError(msgs.join('；'));
     for (const it of added) await check(it.key, it.file);
   }
@@ -103,7 +133,7 @@ export function ImportNew() {
     [next[i], next[j]] = [next[j], next[i]];
     commit(next);
   };
-  const remove = (key) => commit(itemsRef.current.filter((x) => { if (x.key === key) URL.revokeObjectURL(x.url); return x.key !== key; }));
+  const remove = (key) => commit(itemsRef.current.filter((x) => { if (x.key === key && x.url) URL.revokeObjectURL(x.url); return x.key !== key; }));
   async function retake(key, file) {
     if (!file) return;
     commit(itemsRef.current.map((x) => (x.key === key ? { ...x, file, name: file.name, url: URL.createObjectURL(file), qc: null } : x)));
@@ -113,9 +143,11 @@ export function ImportNew() {
   const reds = items.filter((x) => x.qc?.level === 'red').length;
   const checking = items.filter((x) => !x.qc).length;
   const est = estimate(items, cfg?.provider);
+  const total = items.reduce((n, it) => n + pagesOf(it), 0);
+  const photoCount = items.filter((x) => !x.doc).length;
   const problems = [];
   if (!subjectCode) problems.push('选一个学科');
-  if (!items.length) problems.push('选照片');
+  if (!items.length) problems.push('选照片或文档');
   if (checking) problems.push(`还有 ${checking} 张在检查`);
   if (reds) problems.push(`${reds} 张要重拍或删掉（标红的）`);
 
@@ -123,22 +155,36 @@ export function ImportNew() {
     setError('');
     const budget = cfg?.budget;
     const yellows = items.filter((x) => x.qc?.level === 'yellow').length;
-    const msg = `共 ${items.length} 页，预计识别花费${est == null ? '未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}，另加拆题（看「文字解析 AI」的单价）。` +
+    const msg = (photoCount
+      ? `共 ${total} 页（照片 ${photoCount} 张${total > photoCount ? `，文档 ${total - photoCount} 段` : ''}），预计识别花费${est == null ? '未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}，另加拆题（看「文字解析 AI」的单价）。`
+      : `共 ${total} 段文档文字，不用识别，只花拆题的钱（看「文字解析 AI」的单价）。`) +
       (yellows ? `\n有 ${yellows} 张标黄（拍歪 / 边上可能裁掉），确定看得清再继续。` : '') +
       (budget ? `\n本月已花 ${budget.spent} 元${budget.budget != null ? ` / 上限 ${budget.budget} 元` : ''}。` : '') +
       (budget?.over ? '\n⚠ 本月已经到上限了，继续会接着花。' : '') +
-      '\n\n照片传上去后在后台排队识别，关了页面也会继续；识别完照片立刻删掉。开始吗？';
+      (photoCount ? '\n\n照片传上去后在后台排队识别，关了页面也会继续；识别完照片立刻删掉。开始吗？' : '\n\n传上去后在后台拆题，关了页面也会继续。开始吗？');
     if (!confirm(msg)) return;
     try {
       setBusy('建任务…');
       const job = await post('/admin/import/jobs', { subjectCode, title: title.trim() || undefined });
-      for (const [i, it] of itemsRef.current.entries()) {
-        setBusy(`上传第 ${i + 1} / ${itemsRef.current.length} 张…`);
-        await put(`/admin/import/jobs/${job.id}/pages/${i + 1}`, { image: await prepareUpload(it.file, UPLOAD_LONG) });
+      let no = 0;
+      const all = itemsRef.current.reduce((n, it) => n + pagesOf(it), 0);
+      for (const it of itemsRef.current) {
+        if (it.doc) {
+          const parts = it.doc.pages.length;
+          for (const [k, text] of it.doc.pages.entries()) {
+            no++;
+            setBusy(`上传第 ${no} / ${all} 页…`);
+            await put(`/admin/import/jobs/${job.id}/pages/${no}`, { text, source: { kind: it.doc.kind, filename: it.name, part: k + 1, parts } });
+          }
+          continue;
+        }
+        no++;
+        setBusy(`上传第 ${no} / ${all} 页…`);
+        await put(`/admin/import/jobs/${job.id}/pages/${no}`, { image: await prepareUpload(it.file, UPLOAD_LONG) });
       }
-      setBusy('开始识别…');
+      setBusy(photoCount ? '开始识别…' : '开始拆题…');
       await post(`/admin/import/jobs/${job.id}/start`, { estimateYuan: est == null ? null : Number(est.toFixed(4)), confirmOverBudget: Boolean(budget?.over) });
-      itemsRef.current.forEach((x) => URL.revokeObjectURL(x.url));
+      itemsRef.current.forEach((x) => x.url && URL.revokeObjectURL(x.url));
       nav(`/admin/import/${job.id}`);
     } catch (e) {
       setError(e.message);
@@ -149,7 +195,7 @@ export function ImportNew() {
   if (!subjects) return error ? <Alert>{error}</Alert> : <Loading />;
   return (
     <>
-      <PageHead title="导入资料（拍照）" desc="拍书页照片，AI 识别、拆成题目，你逐页核对后入库。照片识别完就删，不保存。" />
+      <PageHead title="导入资料（拍照 / Word / Excel）" desc="拍书页照片，或者直接选 Word、Excel 文件：AI 拆成题目（资料上带着答案、解析的一起读出来），你逐页核对后入库。照片识别完就删，文档原件不上传。" />
       <p className="small"><Link to="/admin/bank">← 返回试卷与校对</Link></p>
       {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
       {!cfg?.provider && cfg ? <Alert>{cfg.modelsError || '「图片解析 AI」还没配，先到 AI 配置页配好'}</Alert> : null}
@@ -169,50 +215,65 @@ export function ImportNew() {
 
         <div className="bench-drop" data-testid="import-drop"
           onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); if (!busy) addFiles(e.dataTransfer?.files || []); }}>
-          <label className={`btn${items.length ? ' ghost' : ''}${busy || items.length >= MAX_PAGES ? ' disabled' : ''}`}>
-            {items.length ? '继续添加照片' : '拍照或选照片 / PDF（可以一次选多张）'}
-            <input type="file" accept="image/*,application/pdf,.pdf" multiple className="visually-hidden" data-testid="import-files"
-              disabled={Boolean(busy) || items.length >= MAX_PAGES}
+          <label className={`btn${items.length ? ' ghost' : ''}${busy || total >= MAX_PAGES ? ' disabled' : ''}`}>
+            {items.length ? '继续添加' : '拍照，或选照片 / PDF / Word / Excel（可以一次选多个）'}
+            <input type="file" accept="image/*,application/pdf,.pdf,.docx,.xlsx,.doc,.xls,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              multiple className="visually-hidden" data-testid="import-files"
+              disabled={Boolean(busy) || total >= MAX_PAGES}
               onChange={(e) => { const fs = [...(e.target.files || [])]; e.target.value = ''; addFiles(fs); }} />
           </label>
           <span className="tiny muted" data-testid="import-count">
-            已选 {items.length} / {MAX_PAGES} 页。按书上的顺序排（可以上下调）。每张当场检查：太小、拍糊、太暗或反光的要重拍；拍歪、边上可能裁掉的提醒一下。
+            已选 {total} / {MAX_PAGES} 页。按书上的顺序排（可以上下调）。照片每张当场检查：太小、拍糊、太暗或反光的要重拍；拍歪、边上可能裁掉的提醒一下。
+            Word、Excel 读成文字，一段算一页；老版本的 .doc / .xls 请先另存为 .docx / .xlsx。
           </span>
         </div>
 
-        {items.map((it, i) => (
-          <div key={it.key} className={`import-item qc-${it.qc?.level || 'wait'}`} data-testid="import-item">
-            <img src={it.url} alt={`第 ${i + 1} 张`} />
+        {items.map((it, i) => {
+          const from = items.slice(0, i).reduce((n, x) => n + pagesOf(x), 0) + 1;
+          return (
+          <div key={it.key} className={`import-item qc-${it.qc?.level || 'wait'}`} data-testid={it.doc ? 'import-doc' : 'import-item'}>
+            {it.doc ? <div className="import-doc-icon" aria-hidden="true">{it.doc.kind === 'xlsx' ? 'XLSX' : 'DOCX'}</div> : <img src={it.url} alt={`第 ${i + 1} 张`} />}
             <div style={{ minWidth: 0, flex: 1 }}>
               <div className="small" style={{ overflowWrap: 'anywhere' }}>
-                <strong>第 {i + 1} 张</strong> · {it.name}{it.w ? `（${it.w}×${it.h}）` : ''}
-                {' '}{it.qc ? <span className={`badge ${QC_BADGE[it.qc.level][0]}`} data-testid="import-qc">{QC_BADGE[it.qc.level][1]}</span> : <span className="tiny muted">检查中…</span>}
+                {it.doc
+                  ? <><strong>第 {from}{it.doc.pages.length > 1 ? `–${from + it.doc.pages.length - 1}` : ''} 页</strong> · {DOC_NAME[it.doc.kind]}「{it.name}」<span data-testid="import-doc-summary">分成 {it.doc.pages.length} 段，约 {it.doc.chars} 字</span></>
+                  : <><strong>第 {from} 张</strong> · {it.name}{it.w ? `（${it.w}×${it.h}）` : ''}</>}
+                {' '}{it.qc ? <span className={`badge ${QC_BADGE[it.qc.level][0]}`} data-testid="import-qc">{it.doc && it.qc.level === 'ok' ? '已读出' : QC_BADGE[it.qc.level][1]}</span> : <span className="tiny muted">检查中…</span>}
               </div>
               {(it.qc?.problems || []).map((p) => (
                 <div key={p.rule} className="tiny" style={{ color: p.level === 'red' ? 'var(--danger)' : 'var(--warn)' }}>{p.message}</div>
               ))}
+              {it.doc ? (
+                <details className="tiny">
+                  <summary>看读出来的文字</summary>
+                  <pre className="bench-text" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{it.doc.pages.join('\n\n')}</pre>
+                </details>
+              ) : null}
               <div className="row" style={{ gap: 6, marginTop: 6 }}>
                 <button className="btn ghost sm" disabled={Boolean(busy) || i === 0} onClick={() => move(i, -1)} aria-label="上移">↑</button>
                 <button className="btn ghost sm" disabled={Boolean(busy) || i === items.length - 1} onClick={() => move(i, 1)} aria-label="下移">↓</button>
-                <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>重拍
-                  <input type="file" accept="image/*" className="visually-hidden" data-testid="import-retake"
-                    onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; retake(it.key, f); }} />
-                </label>
+                {it.doc ? null : (
+                  <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>重拍
+                    <input type="file" accept="image/*" className="visually-hidden" data-testid="import-retake"
+                      onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; retake(it.key, f); }} />
+                  </label>
+                )}
                 <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => remove(it.key)}>去掉</button>
               </div>
             </div>
           </div>
-        ))}
+          );
+        })}
 
         <p className="small" data-testid="import-estimate">
-          共 <strong>{items.length}</strong> 页；识别预计 {est == null ? '花费未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}
+          共 <strong>{total}</strong> 页；{photoCount ? <>识别预计 {est == null ? '花费未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}</> : '文档不用识别'}
           {cfg?.budget ? `；本月已花 ${cfg.budget.spent} 元${cfg.budget.budget != null ? ` / 上限 ${cfg.budget.budget} 元` : ''}` : ''}
         </p>
         {problems.length && !busy ? <p className="small" style={{ color: 'var(--warn)', margin: 0 }} data-testid="import-problems">还差：{problems.join('；')}</p> : null}
         {busy ? <p className="small" data-testid="import-busy">{busy}</p> : null}
         <div className="sticky-actions">
-          <button className="btn" data-testid="import-start" disabled={Boolean(busy) || problems.length > 0 || !cfg?.provider} onClick={start}>
-            {busy ? '上传中…' : '开始识别'}
+          <button className="btn" data-testid="import-start" disabled={Boolean(busy) || problems.length > 0 || (photoCount > 0 && !cfg?.provider)} onClick={start}>
+            {busy ? '上传中…' : photoCount ? '开始识别' : '开始拆题'}
           </button>
         </div>
       </div>
@@ -330,7 +391,8 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
     setMsg(`已入库 ${r.questions} 道题，正在生成答案和解析…`);
     try {
       const a = await post(`/admin/bank/exams/${r.examId}/ai-answers`);
-      setMsg(`已入库 ${r.questions} 道题；AI 生成了 ${a.generated} / ${a.attempted} 道的答案和解析（待你核对）。`);
+      setMsg(`已入库 ${r.questions} 道题；AI 生成了 ${a.generated} / ${a.attempted} 道的答案和解析（待你核对）` +
+        `${a.withMaterialAnswer ? `，其中 ${a.withMaterialAnswer} 道按资料上的答案出` : ''}。`);
     } catch (e) {
       setMsg(`已入库 ${r.questions} 道题；生成答案这一步没成功（${e.message}），可以到校对页再点「AI 生成答案」。`);
     }
@@ -340,7 +402,7 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
     <div data-testid="import-review">
       <div className="card card-pad" style={{ marginBottom: 12 }}>
         <div className="spread">
-          <strong className="small" data-testid="review-head">第 {cur ? cur.pageNo : '—'}/{data.pages.length} 张 · 还剩 {pendingIssues} 处可疑</strong>
+          <strong className="small" data-testid="review-head">第 {cur ? cur.pageNo : '—'}/{data.pages.length} {cur?.source ? '段' : '张'} · 还剩 {pendingIssues} 处可疑</strong>
           <label className="small row" style={{ gap: 6 }}>
             <input type="checkbox" checked={onlyIssues} onChange={(e) => setOnlyIssues(e.target.checked)} data-testid="review-only-issues" /> 只看有可疑处的页
           </label>
@@ -358,7 +420,9 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
       {cur ? (
         <div className="card card-pad stack" data-testid="review-page">
           <div className="spread">
-            <strong>第 {cur.pageNo} 张{cur.printedPage ? `（书上第 ${cur.printedPage} 页）` : ''}</strong>
+            <strong data-testid="review-page-title">{cur.source
+              ? `第 ${cur.pageNo} 段 · ${DOC_NAME[cur.source.kind] || '文档'}「${cur.source.filename}」第 ${cur.source.part}/${cur.source.parts} 段`
+              : `第 ${cur.pageNo} 张${cur.printedPage ? `（书上第 ${cur.printedPage} 页）` : ''}`}</strong>
             {cur.status === '失败' ? <span className="badge danger">识别失败</span> : null}
           </div>
           {issues.filter((i) => i.pageNo === cur.pageNo && !i.qid && !i.resolved && i.scope !== 'job').map((i) => (
@@ -366,22 +430,24 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
           ))}
           {issues.filter((i) => i.pageNo === cur.pageNo && !i.resolved).length === 0 ? <p className="small" style={{ color: 'var(--ok)', margin: 0 }} data-testid="review-clean">本页没有可疑处</p> : null}
           {qsOn(cur).map((q) => (
-            <QuestionEditor key={`${q.id}-${q.stem}-${(q.options || []).join('|')}-${q.no}-${q.questionType}`} q={q} types={types} jobId={jobId}
+            <QuestionEditor key={`${q.id}-${q.stem}-${(q.options || []).join('|')}-${q.no}-${q.questionType}-${q.answer}-${q.explanation}`} q={q} types={types} jobId={jobId}
               issues={issues.filter((i) => i.qid === q.id && !i.resolved)} edited={(draft.edited || {})[q.id]}
               busy={busy} act={act} resolve={resolve} />
           ))}
           {!qsOn(cur).length && cur.status !== '失败' ? <p className="small muted">这一页没有拆出题（说明、页眉之类）。</p> : null}
           <details>
-            <summary className="small">看这一页识别出的原文</summary>
+            <summary className="small">{cur.source ? '看这一段的原文' : '看这一页识别出的原文'}</summary>
             <pre className="bench-text" style={{ whiteSpace: 'pre-wrap' }}>{cur.text || '（没有识别出文字）'}</pre>
             {cur.textAlt ? (<><div className="tiny muted">第二遍识别：</div><pre className="bench-text" style={{ whiteSpace: 'pre-wrap' }}>{cur.textAlt}</pre></>) : null}
           </details>
           <div className="row" style={{ gap: 8 }}>
             <button className="btn sm" data-testid="review-page-ok" disabled={Boolean(busy)} onClick={() => act('这页没问题', () => post(`/admin/import/jobs/${jobId}/pages/${cur.pageNo}/ok`))}>这页没问题</button>
-            <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>这页重拍
-              <input type="file" accept="image/*" className="visually-hidden" data-testid="review-retake"
-                onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; retakePage(f); }} />
-            </label>
+            {cur.source ? null : (
+              <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>这页重拍
+                <input type="file" accept="image/*" className="visually-hidden" data-testid="review-retake"
+                  onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; retakePage(f); }} />
+              </label>
+            )}
           </div>
         </div>
       ) : null}
@@ -409,9 +475,13 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
   const [type, setType] = useState(q.questionType);
   const [stem, setStem] = useState(q.stem || '');
   const [opts, setOpts] = useState((q.options || []).join('\n'));
-  const dirty = String(no) !== String(q.no ?? '') || type !== q.questionType || stem !== (q.stem || '') || opts !== (q.options || []).join('\n');
+  const [ans, setAns] = useState(q.answer || '');
+  const [expl, setExpl] = useState(q.explanation || '');
+  const dirty = String(no) !== String(q.no ?? '') || type !== q.questionType || stem !== (q.stem || '') || opts !== (q.options || []).join('\n')
+    || ans !== (q.answer || '') || expl !== (q.explanation || '');
   const save = () => act('保存', () => patch(`/admin/import/jobs/${jobId}/questions/${q.id}`, {
     no: no === '' ? null : Number(no), questionType: type, stem, options: opts.trim() ? opts.split('\n').map((x) => x.trim()).filter(Boolean) : null,
+    answer: ans.trim() || null, explanation: expl.trim() || null,
   }));
   return (
     <div className={`import-q${issues.length ? ' suspect' : ''}`} data-testid="review-question">
@@ -425,6 +495,17 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
       </div>
       <textarea className="input" rows={2} aria-label="题干" value={stem} onChange={(e) => setStem(e.target.value)} data-testid="review-stem" />
       <textarea className="input" rows={Math.max(2, opts.split('\n').length)} aria-label="选项（一行一个）" placeholder="选项，一行一个（没有就空着）" value={opts} onChange={(e) => setOpts(e.target.value)} />
+      {/* 资料上的答案、解析：拆题时读出来的，入库后出答案以它为准；资料上没有就空着，交给 AI */}
+      <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+        <label className="tiny muted" htmlFor={`ans-${q.id}`} style={{ whiteSpace: 'nowrap' }}>资料答案</label>
+        <input id={`ans-${q.id}`} className="input" style={{ flex: 1, minWidth: 0 }} value={ans} placeholder="资料上没有就空着，交给 AI"
+          onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
+      </div>
+      {q.handwrittenAnswer ? <div className="tiny muted">书上手写的：{q.handwrittenAnswer}（只拿来比对，不采用）</div> : null}
+      {expl || q.explanation ? (
+        <textarea className="input" rows={2} aria-label="资料上的解析" placeholder="资料上的解析（没有就空着）" value={expl}
+          onChange={(e) => setExpl(e.target.value)} data-testid="review-explanation" />
+      ) : null}
       <div className="row" style={{ gap: 8 }}>
         <button className="btn sm" disabled={!dirty || Boolean(busy)} onClick={save} data-testid="review-save">保存</button>
         <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => confirm('删掉这一道？（页眉、说明被当成了题时用）') && act('删题', () => api(`/admin/import/jobs/${jobId}/questions/${q.id}`, { method: 'DELETE' }))}>删掉这道</button>

@@ -17,6 +17,8 @@ check('中间的空白不算', sameAnswer('take  off', 'takeoff'), true);
 check('不同的字母不一样', sameAnswer('A', 'B'), false);
 check('两边都空不算一样（空不是"一致"）', sameAnswer('', ''), false);
 check('一边是 null 不一样', sameAnswer(null, 'A'), false);
+check('多空题几个空之间用什么隔开不算（资料写"甲；乙"、现在拼出来是"甲 / 乙"）', sameAnswer('甲；乙', '甲 / 乙'), true);
+check('隔开的空换了先后不算一样', sameAnswer('甲；乙', '乙 / 甲'), false);
 
 console.log('== 疑点和排位 ==');
 const q = (o = {}) => ({ stem_problem: null, book_answer: null, handwritten: null, confidence: '高', answer_state: '待核', ...o });

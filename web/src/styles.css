@@ -947,6 +947,9 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
 /* AI 拆题导入（第三期）：选的照片一张一行（缩略图 + 质检结论）、核对页的题和可疑处 */
 .import-item { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-left-width: 4px; border-radius: 8px; padding: 8px; min-width: 0; }
 .import-item img { width: 72px; height: 96px; object-fit: cover; border-radius: 4px; background: #f6f7f9; flex: none; }
+/* Word / Excel 在导入页上不是一张图：画一个和照片缩略图一样大的文件块 */
+.import-doc-icon { width: 72px; height: 96px; border-radius: 4px; background: var(--primary-tint); color: var(--primary-dark);
+  display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; letter-spacing: .5px; flex: none; }
 .import-item.qc-ok { border-left-color: var(--ok); }
 .import-item.qc-yellow { border-left-color: var(--warn); }
 .import-item.qc-red { border-left-color: var(--danger); background: var(--danger-tint); }

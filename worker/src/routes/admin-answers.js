@@ -19,9 +19,11 @@ export const answersRouter = new Hono();
 const bad = (c, status, error, message, extra = {}) => c.json({ error, message, ...extra }, status);
 const BATCH = 40;
 
-// 两个答案算不算一样：选择题比字母，其余去掉空白、全半角、大小写、句末标点再比
+// 两个答案算不算一样：选择题比字母，其余去掉空白、全半角、大小写、句末标点再比。
+// 多空题的几个空之间用什么隔开不算（资料上写"甲；乙"，现在的答案拼出来是"甲 / 乙"）
 export function sameAnswer(a, b) {
-  const n = (x) => String(x ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/[.。;；,，]+$/, '').toLowerCase();
+  const n = (x) => String(x ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/[.。;；,，]+$/, '')
+    .replace(/[/;；,，、|]+/g, '/').toLowerCase();
   return n(a) !== '' && n(a) === n(b);
 }
 
@@ -53,8 +55,9 @@ async function loadExam(db, examId) {
 /** 一道题的疑点和排位（越小越靠前）。 */
 export function reviewRank(q, cur) {
   const reasons = [];
-  if (q.stem_problem) reasons.push({ kind: 'stem', text: `做题时发现题面有问题：${q.stem_problem}` });
-  if (q.book_answer && cur && !sameAnswer(q.book_answer, cur)) reasons.push({ kind: 'book', text: `原书答案页是「${q.book_answer}」，AI 答的是「${cur}」` });
+  if (q.stem_problem) reasons.push({ kind: 'stem', text: `做题时发现的问题：${q.stem_problem}` });
+  // book_answer 有两个来处：导入时资料上印着的答案、后来传的原书答案页，都是"原书上的答案"
+  if (q.book_answer && cur && !sameAnswer(q.book_answer, cur)) reasons.push({ kind: 'book', text: `原书上的答案是「${q.book_answer}」，现在的答案是「${cur}」` });
   if (q.handwritten && cur && !sameAnswer(q.handwritten, cur)) reasons.push({ kind: 'hand', text: `书上手写的是「${q.handwritten}」，AI 答的是「${cur}」` });
   if (q.confidence === '低' || q.confidence === '中') reasons.push({ kind: 'unsure', text: `AI 自己说拿不准（把握：${q.confidence}）` });
   if (!cur && q.answer_state !== ANSWER_CONFIRMED) reasons.push({ kind: 'missing', text: '还没有答案' });

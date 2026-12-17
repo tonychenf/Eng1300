@@ -81,8 +81,33 @@ export function shapeFlags(data) {
   return { confidence: ['高', '中', '低'].includes(c) ? c : null, stemProblem: problem };
 }
 
+// 资料上带着答案的题（导入时从 Word / Excel / 照片里读出来的，2026-12）：以资料为准，AI 只负责把它
+// 落到这道题要的形状上（各空、采分点）、写解析和考点。资料答案明显错了也照写，只在 stemProblem 里说——
+// 由人去判断，不让模型自己改掉资料。
+const MATERIAL_RULE = {
+  CHOICE: () => 'choice 写资料的那个字母',
+  BLANKS: (shape) => `按题干里空的先后，把资料答案分到 ${shape.count} 个空里，不要改字`,
+  POINTS: () => '采分点只从资料答案里拆，不要另加资料里没有的内容',
+  TEXT: () => 'answer 照抄资料答案',
+};
+function materialLines(question, shape) {
+  if (!question.materialAnswer) return '';
+  const rule = (MATERIAL_RULE[shape.kind] || MATERIAL_RULE.TEXT)(shape);
+  return `\n资料上给的答案是：「${question.materialAnswer}」。以资料答案为准：${rule}。` +
+    '你认为资料答案错了，答案仍按资料写，在 stemProblem 里说明哪里不对。' +
+    (question.materialExplanation ? `\n资料上的解析：「${question.materialExplanation}」（explanation 照它的意思写）。` : '');
+}
+
+/** 资料答案对得上这道题的某个选项字母就返回那个字母，对不上返回 null（交给 AI 自己做）。 */
+export function materialChoice(question) {
+  const t = String(question.materialAnswer ?? '').normalize('NFKC').toUpperCase().replace(/[\s()（）.．、。:：]/g, '');
+  if (!/^[A-Z]$/.test(t)) return null;
+  const labels = (question.options || []).map((o) => String(o).trim().slice(0, 1).toUpperCase());
+  return !labels.length || labels.includes(t) ? t : null;
+}
+
 function askFor(question, shape, kpNames = []) {
-  const stem = question.stem || '';
+  const stem = (question.stem || '') + materialLines(question, shape);
   const opts = (question.options || []).join('\n');
   const KP = ',"knowledgePoints":["…"],"confidence":"高|中|低","stemProblem":null';
   const tail = EXPL_RULE + kpRule(kpNames) + FLAG_RULE;
@@ -218,10 +243,31 @@ export async function generateAnswers(env, { questions, subjectId, prompt, purpo
         ],
       });
       const shaped = shapeAnswer(data, q, shape);
+      const flags = shapeFlags(data);
+      // 资料答案能原样用的（选择题的字母、一句话的简答）不信模型的转述：直接用资料的。
+      // 模型选的和资料不一样又没说为什么，把两个都写进"做题时发现的问题"，让人看
+      let fromMaterial = false;
+      const mat = shape.kind === 'CHOICE' ? materialChoice(q) : shape.kind === 'TEXT' ? q.materialAnswer || null : null;
+      if (mat) {
+        if (shape.kind === 'CHOICE' && shaped.answer !== mat && !flags.stemProblem) {
+          flags.stemProblem = `AI 做这道题选的是 ${shaped.answer}，资料答案是 ${mat}，请确认资料答案对不对`;
+        }
+        shaped.answer = mat;
+        fromMaterial = true;
+      }
       if (!shaped.explanation) withoutExplanation.push({ questionId: q.questionId, ord: q.ord });
       if (!shaped.knowledgePoints.length) withoutKnowledgePoints.push({ questionId: q.questionId, ord: q.ord });
-      generated.push({ questionId: q.questionId, shape: shape.kind, ...shaped, flags: shapeFlags(data) });
+      generated.push({ questionId: q.questionId, shape: shape.kind, ...shaped, flags, fromMaterial });
     } catch (e) {
+      // AI 没出来，但资料上的答案能原样用（选择题字母、简答）：答案照样落库（待核），只是没有 AI 写的解析和考点
+      const mat = shape.kind === 'CHOICE' ? materialChoice(q) : shape.kind === 'TEXT' ? q.materialAnswer || null : null;
+      if (mat) {
+        withoutExplanation.push({ questionId: q.questionId, ord: q.ord });
+        withoutKnowledgePoints.push({ questionId: q.questionId, ord: q.ord });
+        generated.push({ questionId: q.questionId, shape: shape.kind, answer: mat, items: null, explanation: '', knowledgePoints: [],
+          flags: { confidence: null, stemProblem: null }, fromMaterial: true, aiFailed: e.code || 'ai_failed' });
+        return;
+      }
       failures.push({ questionId: q.questionId, ord: q.ord, reason: e.code || 'ai_failed',
         message: String(e.message || e).slice(0, 200) });
     }

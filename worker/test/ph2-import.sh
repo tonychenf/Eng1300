@@ -204,6 +204,8 @@ check "形状不对：重试一次（共 2 次）后整份失败、说清拆题�
   "$(stats | jq -r '.splitCalls')/$(one "SELECT status || ':' || (error LIKE '%拆题失败%') FROM import_jobs WHERE job_id = '$BADJ';")" "2/失败:1"
 check "识别出的文字留着" "$(one "SELECT length(text) > 100 FROM import_pages WHERE job_id = '$BADJ';")" "1"
 check "重拆 → 回到识别中，下一次醒来再拆" "$(code -X POST "$BASE/admin/import/jobs/$BADJ/resplit" -H "Authorization: Bearer $ADMIN")/$(one "SELECT status FROM import_jobs WHERE job_id = '$BADJ';")" "200/识别中"
+# 醒来一次只拆最早的一份：它留在识别中的话，后面几段的任务都要排在它后面
+check "（收尾）这份放弃掉 → 200" "$(code -X POST "$BASE/admin/import/jobs/$BADJ/abandon" -H "Authorization: Bearer $ADMIN")" "200"
 
 echo
 echo "== 放弃：排队的图一并删掉 =="
@@ -214,6 +216,109 @@ check "放弃 → 200，删了 2 张图" "$(code -X POST "$BASE/admin/import/job
 check "放弃过的不能再放弃 → 409" "$(code -X POST "$BASE/admin/import/jobs/$AB/abandon" -H "Authorization: Bearer $ADMIN")" "409"
 check "列表里看得到各个任务和状态" "$(A "$BASE/admin/import/jobs?subjectCode=pubeng" | jq -r --arg a "$AB" '[.jobs[] | select(.job_id == $a) | .status] | first')" "已放弃"
 check "D1 里从头到尾没有图片内容" "$(one "SELECT COUNT(*) FROM import_pages WHERE text LIKE '%base64%' OR text_alt LIKE '%base64%';")/$(one "SELECT COUNT(*) FROM import_jobs WHERE draft_json LIKE '%data:image%';")" "0/0"
+
+echo
+echo "== Word / Excel：读成文字直接拆题，资料上的答案一起读出来（2026-12）=="
+# 文件在 node 里现拼（test/lib/office-fixtures.mjs），用导入页同一个解析器（src/import/doc-text.js）读成段——
+# 浏览器里就是这一步。期望的题数、答案从样例现算，不写死
+node --input-type=module -e "
+import { documentPages } from './src/import/doc-text.js';
+import { makeDocx, makeXlsx, SAMPLE_DOCX_BODY, SAMPLE_XLSX_SHEETS } from './test/lib/office-fixtures.mjs';
+import { writeFileSync } from 'node:fs';
+// Word：样例 + 答案表里多一条对不上题的（第 4 题）
+const body = [...SAMPLE_DOCX_BODY, '4. D'];
+const docx = await documentPages('样例.docx', makeDocx(body, { numbering: true }));
+const xlsx = await documentPages('样例.xlsx', makeXlsx(SAMPLE_XLSX_SHEETS));
+const rows = SAMPLE_XLSX_SHEETS[0].rows;
+const ai = rows[0].indexOf('答案');
+writeFileSync('$WORK/docs.json', JSON.stringify({
+  docx, xlsx,
+  docxQuestions: body.filter((b) => b && b.numId).length,
+  xlsxAnswers: rows.slice(1).map((r) => r[ai]).join(','),
+}));
+" || { echo "  拼样例文件失败"; FAIL=$((FAIL+1)); }
+put_text() {   # 任务 页序 文件 第几段（从 1 起）
+  code -X PUT "$BASE/admin/import/jobs/$1/pages/$2" -H "Authorization: Bearer $ADMIN" \
+    -d "$(jq -c --arg f "$3" --argjson k "$4" '(if ($f | endswith(".xlsx")) then .xlsx else .docx end) as $d
+          | { text: $d.pages[$k - 1], source: { kind: $d.kind, filename: $f, part: $k, parts: ($d.pages | length) } }' "$WORK/docs.json")"
+}
+NDQ=$(jq -r '.docxQuestions' "$WORK/docs.json")
+check "（前提）样例 Word 读成 1 段、标出了 1 张图；Excel 读成 1 段" \
+  "$(jq -r '"\(.docx.pages | length)/\(.docx.images)/\(.xlsx.pages | length)"' "$WORK/docs.json")" "1/1/1"
+
+DOCJ=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"Word 导入"}' | jq -r '.id')
+KV0=$(kv_keys)
+check "传一段 Word 文字 → 200、直接是已识别" "$(put_text "$DOCJ" 1 '样例.docx' 1)/$(jq -r '.status' "$WORK/last.json")" "200/已识别"
+check "空文字、不认识的 kind、超长 → 400" \
+  "$(code -X PUT "$BASE/admin/import/jobs/$DOCJ/pages/2" -H "Authorization: Bearer $ADMIN" -d '{"text":"  ","source":{"kind":"docx","filename":"a.docx","part":1,"parts":1}}')/$(code -X PUT "$BASE/admin/import/jobs/$DOCJ/pages/2" -H "Authorization: Bearer $ADMIN" -d '{"text":"x","source":{"kind":"pdf","filename":"a.pdf","part":1,"parts":1}}')/$(code -X PUT "$BASE/admin/import/jobs/$DOCJ/pages/2" -H "Authorization: Bearer $ADMIN" -d "$(jq -nc --arg t "$(head -c 4001 /dev/zero | tr '\0' 'x')" '{text:$t,source:{kind:"docx",filename:"a.docx",part:1,parts:1}}')")" "400/400/400"
+check "文字不进 KV；D1 记下了来自哪个文件的第几段" \
+  "$(($(kv_keys) - KV0))/$(one "SELECT kind || ':' || filename || ':' || part || '/' || parts FROM import_page_sources WHERE job_id = '$DOCJ' AND page_no = 1;")" "0/docx:样例.docx:1/1"
+put_text "$DOCJ" 2 '样例.docx' 1 >/dev/null
+check "同一个位置换成照片：来源跟着去掉；再删掉这一页 → 200" \
+  "$(put_page "$DOCJ" 2 'STUBPAGE:121:0')/$(one "SELECT COUNT(*) FROM import_page_sources WHERE job_id = '$DOCJ' AND page_no = 2;")/$(code -X DELETE "$BASE/admin/import/jobs/$DOCJ/pages/2" -H "Authorization: Bearer $ADMIN")/$(kv_keys)" "200/0/200/$KV0"
+check "全是文档：开始 → 直接进识别中（不用识别）" "$(code -X POST "$BASE/admin/import/jobs/$DOCJ/start" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '.status' "$WORK/last.json")" "200/识别中"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+tick
+check "醒来一次：没调读图模型、拆题 1 次、进待核对" \
+  "$(stats | jq -r '"\(.importOcrCalls | length)/\(.splitCalls)"')/$(one "SELECT status FROM import_jobs WHERE job_id = '$DOCJ';")" "0/1/待核对"
+check "拆题提示里写的是第几段、来自哪个 Word 文件，而且要了资料上的答案" \
+  "$(curl -s "$STUB/last-prompt" | jq -r '[.prompts[] | select(test("拆成大题和题目"))] | last | (test("【第 1 段，来自Word 文档「样例.docx」") and test("answerKey") and test("资料里印着这道题的答案"))')" "true"
+A "$BASE/admin/import/jobs/$DOCJ" > "$WORK/doc.json"
+check "拆出 $NDQ 道题（样例里带自动编号的段数）、这一页标着来自样例.docx" \
+  "$(jq -r '"\([.draft.sections[].questions[]] | length)/\(.pages[0].source.filename)"' "$WORK/doc.json")" "$NDQ/样例.docx"
+check "题后的「答案：B」「解析：…」读进了第 1 题" \
+  "$(jq -r '[.draft.sections[].questions[] | select(.no == 1)][0] | "\(.answer)/\(.explanation)"' "$WORK/doc.json")" "B/large 和 big 同义。"
+check "文末答案表按题号对回第 2、3 题" \
+  "$(jq -r '[.draft.sections[].questions[] | select(.no == 2 or .no == 3) | .answer] | join(",")' "$WORK/doc.json")" "B,C"
+check "答案表里对不上题的第 4 题：整份列一条可疑（说清找不到第 4 题）" \
+  "$(jq -r '[.issues[] | select(.rule == "answerKey")] | "\(length)/\(.[0].message | test("第 4 题.*没有第 4 题"))"' "$WORK/doc.json")" "1/true"
+check "带图的第 3 题：模型说要看图，标成可疑" "$(jq -r '[.issues[] | select(.rule == "doubt") | .message] | any(test("要看图"))' "$WORK/doc.json")" "true"
+check "文档的页不能重拍 → 409 not_a_photo" \
+  "$(code -X PUT "$BASE/admin/import/jobs/$DOCJ/pages/1/retake" -H "Authorization: Bearer $ADMIN" -d "$(jq -nc --arg i "$(img 'STUBPAGE:121:0')" '{image:$i}')")/$(jq -r '.error' "$WORK/last.json")" "409/not_a_photo"
+Q2=$(jq -r '[.draft.sections[].questions[] | select(.no == 2)][0].id' "$WORK/doc.json")
+check "把第 2 题的资料答案改成 E（不是选项里的字母）→ 记下改了 answer，多一条可疑" \
+  "$(code -X PATCH "$BASE/admin/import/jobs/$DOCJ/questions/$Q2" -H "Authorization: Bearer $ADMIN" -d '{"answer":"E"}')/$(jq -r '.changed | join(",")' "$WORK/last.json")/$(A "$BASE/admin/import/jobs/$DOCJ" | jq -r '[.issues[] | select(.rule == "answer")] | length')" "200/answer/1"
+# 改回 B，同时在题干里写【不服】：替身出答案时故意选别的，验"资料为准、模型不同意要报出来"
+check "改回 B（题干加【不服】）→ 那条可疑没了" \
+  "$(code -X PATCH "$BASE/admin/import/jobs/$DOCJ/questions/$Q2" -H "Authorization: Bearer $ADMIN" -d '{"answer":" B ","stem":"She ___ to school every day. 【不服】"}')/$(A "$BASE/admin/import/jobs/$DOCJ" | jq -r '[.issues[] | select(.rule == "answer")] | length')" "200/0"
+A -X POST "$BASE/admin/import/jobs/$DOCJ/issues/resolve" -d "$(A "$BASE/admin/import/jobs/$DOCJ" | jq -c '{ids: [.issues[] | select(.resolved | not) | .id]}')" >/dev/null
+check "入库 → 200，$NDQ 道都带着资料答案" "$(code -X POST "$BASE/admin/import/jobs/$DOCJ/commit" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '.withMaterialAnswer' "$WORK/last.json")" "200/$NDQ"
+DEX=$(jq -r '.examId' "$WORK/last.json")
+check "资料答案存进核答案的旗标；资料上的解析直接落库；答案本身还缺（等出答案那一步按题型落）" \
+  "$(one "SELECT group_concat(f.book_answer, ',') FROM (SELECT * FROM questions WHERE exam_id = '$DEX' ORDER BY ord) q JOIN answer_review_flags f ON f.question_id = q.question_id;")/$(one "SELECT answer_explanation FROM questions WHERE exam_id = '$DEX' AND ord = 1;")/$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '$DEX' AND answer_state = '缺答案';")" "B,B,C/large 和 big 同义。/$NDQ"
+check "出答案 → 200，$NDQ 道都按资料出" "$(code -X POST "$BASE/admin/bank/exams/$DEX/ai-answers" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.generated)/\(.withMaterialAnswer)"' "$WORK/last.json")" "200/$NDQ/$NDQ"
+check "答案就是资料的（模型不服的那道也照资料）、来源记 OFFICIAL、待核" \
+  "$(one "SELECT group_concat(answer || ':' || answer_source || ':' || answer_state, ',') FROM (SELECT * FROM questions WHERE exam_id = '$DEX' ORDER BY ord);")" "B:OFFICIAL:待核,B:OFFICIAL:待核,C:OFFICIAL:待核"
+check "资料带解析的第 1 题解析没被 AI 盖掉；没带的第 3 题用 AI 写的" \
+  "$(one "SELECT answer_explanation FROM questions WHERE exam_id = '$DEX' AND ord = 1;")/$(one "SELECT answer_explanation LIKE '替身解析%' FROM questions WHERE exam_id = '$DEX' AND ord = 3;")" "large 和 big 同义。/1"
+A "$BASE/admin/bank/exams/$DEX/answer-queue" > "$WORK/queue.json"
+check "核答案：模型不服的第 2 题排最前、说清两边各是什么；和资料一致的两道在「其余」里可以整组确认" \
+  "$(jq -r '"\([.flagged[] | .ord] | join(","))/\(.flagged[0].reasons[0].text | test("AI 做这道题选的是 A，资料答案是 B"))/\([.rest[] | .ord] | join(","))"' "$WORK/queue.json")" "2/true/1,3"
+
+echo
+echo "== Excel 和照片混在一个任务里；出答案失败时资料答案照样落库 =="
+MIX=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"Excel 加照片"}' | jq -r '.id')
+put_text "$MIX" 1 '样例.xlsx' 1 >/dev/null
+put_page "$MIX" 2 'STUBPAGE:121:0' >/dev/null
+check "有照片：开始 → 待识别（照片要排队识别）" "$(code -X POST "$BASE/admin/import/jobs/$MIX/start" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '.status' "$WORK/last.json")" "200/待识别"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+tick
+check "只识别了照片那一页、拆题 1 次、进待核对" \
+  "$(stats | jq -r '"\(.importOcrCalls | join(","))/\(.splitCalls)"')/$(one "SELECT status FROM import_jobs WHERE job_id = '$MIX';")" "STUBPAGE:121:0/1/待核对"
+check "拆题提示里讲了 Excel 一行一题、答案列" "$(curl -s "$STUB/last-prompt" | jq -r '[.prompts[] | select(test("拆成大题和题目"))] | last | test("从 Excel 读出来的部分")')" "true"
+A "$BASE/admin/import/jobs/$MIX" > "$WORK/mix.json"
+check "Excel 每行一道题、答案列读进了答案（和表里的一样）；照片那页的题没有资料答案" \
+  "$(jq -r '[.draft.sections[].questions[] | select(.pageNo == 1) | .answer] | join(",")' "$WORK/mix.json")/$(jq -r '[.draft.sections[].questions[] | select(.pageNo == 2) | .answer] | map(select(. != null)) | length' "$WORK/mix.json")" "$(jq -r '.xlsxAnswers' "$WORK/docs.json")/0"
+A -X POST "$BASE/admin/import/jobs/$MIX/issues/resolve" -d "$(jq -c '{ids: [.issues[] | select(.resolved | not) | .id]}' "$WORK/mix.json")" >/dev/null
+for p in 1 2; do A -X POST "$BASE/admin/import/jobs/$MIX/pages/$p/ok" >/dev/null; done
+MEX=$(A -X POST "$BASE/admin/import/jobs/$MIX/commit" -d '{}' | jq -r '.examId')
+NXQ=$(jq -r '[.draft.sections[].questions[] | select(.pageNo == 1)] | length' "$WORK/mix.json")
+NPQ=$(jq -r '[.draft.sections[].questions[] | select(.pageNo == 2)] | length' "$WORK/mix.json")
+# 文字解析 AI 指向替身的 /fail/：每次调用 500
+A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/fail/v1" '{baseUrl:$u,apiKey:"stub-key",model:"stub-split",priceInPerM:3,priceOutPerM:4}')" >/dev/null
+check "AI 全失败：带资料答案的 $NXQ 道照样有答案（OFFICIAL、待核），照片那 $NPQ 道记失败" \
+  "$(code -X POST "$BASE/admin/bank/exams/$MEX/ai-answers" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.generated)/\(.failures | length)"' "$WORK/last.json")/$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '$MEX' AND answer_source = 'OFFICIAL' AND answer_state = '待核' AND answer IS NOT NULL;")" "200/$NXQ/$NPQ/$NXQ"
+A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/v1" --argjson pi $TIN --argjson po $TOUT '{baseUrl:$u,apiKey:"stub-key",model:"stub-split",priceInPerM:$pi,priceOutPerM:$po}')" >/dev/null
 
 echo
 echo "== 小结: $PASS 通过, $FAIL 失败 =="
