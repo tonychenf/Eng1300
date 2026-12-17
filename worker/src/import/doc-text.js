@@ -54,7 +54,9 @@ const unescapeXml = (s) => String(s).replace(/&(#x?[0-9A-Fa-f]+|[a-z]+);/g, (who
 
 // 一道题的开头：1. / 1、/ （1）/ 一、/ 第1题。按这个断段，尽量不把一道题切到两段里
 // （拆题是几段一次调用，切开的题要是正好落在两次调用之间，题干和选项就分家了）
-const Q_START = /^\s*(?:\d{1,3}\s*[.．、)）]|[（(]\s*\d{1,3}\s*[)）]|[一二三四五六七八九十]{1,3}\s*[、.．]|第\s*\d{1,3}\s*题)/;
+// 拆题分段时估输出量也按它数题（lib/import-split.js 的 estimateSplitTokens）
+export const QUESTION_START = /^\s*(?:\d{1,3}\s*[.．、)）]|[（(]\s*\d{1,3}\s*[)）]|[一二三四五六七八九十]{1,3}\s*[、.．]|第\s*\d{1,3}\s*题)/;
+const Q_START = QUESTION_START;
 
 /** 若干行 → 若干段：每段不超过 pageChars，攒够 softChars 以后在下一道题的开头断开。head 是每段开头都带的一行（Excel 的表头）。 */
 export function chunkLines(lines, { softChars = DOC_LIMITS.softChars, pageChars = DOC_LIMITS.pageChars, head = null, isStart = (l) => Q_START.test(l) } = {}) {

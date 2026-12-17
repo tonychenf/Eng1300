@@ -211,6 +211,13 @@ function stubSplit(prompt) {
       if (ans) { const q = questions[questions.length - 1]; if (q) q.answer = ans[1]; continue; }
       const ex = ln.match(/^解析[:：]\s*(.+)$/);
       if (ex) { const q = questions[questions.length - 1]; if (q) q.explanation = ex[1]; continue; }
+      // 【题型码】1. 题干：不是选择题（翻译、简答），后面不像选项、答案的行都是它的参考答案（照真资料：题后整段、没写「答案」）
+      const typed = ln.match(/^【([a-z_]+)】(\d+)\.\s+(.*)$/);
+      if (typed) {
+        questions.push({ no: Number(typed[2]), questionType: typed[1], stem: typed[3], options: null, answer: null, explanation: null,
+          handwrittenAnswer: null, pageNo: Number(pageNo), doubt: null });
+        continue;
+      }
       const m = ln.match(/^(\d+)\.\s+(.*)$/);
       if (m) {
         const pic = m[2].includes('[图]');
@@ -220,6 +227,7 @@ function stubSplit(prompt) {
       }
       const q = questions[questions.length - 1];
       if (!q) continue;
+      if (q.questionType !== 'single_choice') { q.answer = q.answer ? `${q.answer}\n${ln}` : ln; continue; }
       for (const o of ln.matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)) q.options.push(`${o[1]}. ${o[2].trim()}`);
     }
   }

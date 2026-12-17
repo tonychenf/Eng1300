@@ -246,6 +246,7 @@ try {
       check(`PC｜Word 拆出 ${DOC_ANS.length} 道，资料答案（题后的和文末答案表的）都读进来了`,
         (await dq.locator('[data-testid="review-answer"]').evaluateAll((els) => els.map((e) => e.value))).join(','), DOC_ANS.join(','));
       check('PC｜题后的解析也读进来了', await dq.first().locator('[data-testid="review-explanation"]').inputValue(), DOC_EXPL);
+      check('PC｜选择题的资料答案是单行框', await dq.first().locator('[data-testid="review-answer"]').evaluate((el) => el.tagName), 'INPUT');
       check('PC｜文档的段没有「重拍」', await page.locator('[data-testid="review-retake"]').count(), 0);
       await page.locator('[data-testid="review-next"]').click();
       check('PC｜第 2 段是 Excel，答案列读进来了（Word 的答案表没串过来）',
@@ -261,6 +262,28 @@ try {
       const ND = DOC_ANS.length + XLSX_ANS.length;
       check(`PC｜入库 ${ND} 道、AI 出答案时 ${ND} 道都按资料上的答案出`,
         await shows(page.locator(`text=/已入库 ${ND} 道题；AI 生成了 ${ND} \\/ ${ND} 道.*其中 ${ND} 道按资料上的答案出/`), 20000), true);
+
+      // 翻译、简答、论述的资料答案是题后的大段文字（没写「答案」）：核对页用多行框、几行都在
+      // （以前是单行框：一千多字的论述答案看不全，一改浏览器还把换行吞掉。2026-12，用户的复习资料）
+      const LONG_ANS = ['I have been learning English for three years.', 'Every morning I read aloud for half an hour.', 'Now I can talk with foreign friends.'];
+      await page.goto(`${BASE}/admin/bank`, { waitUntil: 'networkidle' });
+      await page.locator('[data-testid="bank-import-photos"]').click();
+      await page.selectOption('#imp-subject', 'pubeng');
+      await page.locator('[data-testid="import-files"]').evaluate((el) => {
+        window.__picked = [];
+        el.addEventListener('change', () => { window.__picked.push(...[...el.files].map((f) => f.name)); }, { capture: true });
+      });
+      await page.setInputFiles('[data-testid="import-files"]', { name: '段落翻译.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        buffer: Buffer.from(makeDocx(['一、段落翻译', '【paragraph_translate】1. 把下面这段话译成英文。', ...LONG_ANS])) });
+      check('PC｜段落翻译的 Word 进了选择框', await page.evaluate(() => window.__picked.join(',')), '段落翻译.docx');
+      await page.locator('[data-testid="import-start"]').click();
+      await page.waitForURL(/\/admin\/import\/imp-/, { timeout: 30000 });
+      await tick(page);
+      check('PC｜段落翻译拆完、进了核对', await shows(review, 20000), true);
+      const longBox = page.locator('[data-testid="review-question"]').first().locator('[data-testid="review-answer"]');
+      check('PC｜翻译题的资料答案：多行框、看得见、三行都在（换行没被吞掉）',
+        `${await shows(longBox)}/${JSON.stringify(await longBox.evaluate((el) => [el.tagName, el.value, el.rows]))}`,
+        `true/${JSON.stringify(['TEXTAREA', LONG_ANS.join('\n'), 3])}`);
     }
 
     check(`${label}｜整个过程没有页面报错`, errors.join(' | ') || '无', '无');

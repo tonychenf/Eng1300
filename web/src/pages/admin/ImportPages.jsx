@@ -495,12 +495,22 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
       </div>
       <textarea className="input" rows={2} aria-label="题干" value={stem} onChange={(e) => setStem(e.target.value)} data-testid="review-stem" />
       <textarea className="input" rows={Math.max(2, opts.split('\n').length)} aria-label="选项（一行一个）" placeholder="选项，一行一个（没有就空着）" value={opts} onChange={(e) => setOpts(e.target.value)} />
-      {/* 资料上的答案、解析：拆题时读出来的，入库后出答案以它为准；资料上没有就空着，交给 AI */}
-      <div className="row" style={{ gap: 8, alignItems: 'center' }}>
-        <label className="tiny muted" htmlFor={`ans-${q.id}`} style={{ whiteSpace: 'nowrap' }}>资料答案</label>
-        <input id={`ans-${q.id}`} className="input" style={{ flex: 1, minWidth: 0 }} value={ans} placeholder="资料上没有就空着，交给 AI"
-          onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
-      </div>
+      {/* 资料上的答案、解析：拆题时读出来的，入库后出答案以它为准；资料上没有就空着，交给 AI。
+          选择题是一个字母，单行框；名词解释、简答、论述、翻译的参考答案是大段文字，用多行框——
+          单行框看不全，浏览器还会把换行吞掉（2026-12，用户的复习资料：论述题的答案一千多字、几十行） */}
+      {types.find((t) => t.code === type)?.widget === 'choice' ? (
+        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <label className="tiny muted" htmlFor={`ans-${q.id}`} style={{ whiteSpace: 'nowrap' }}>资料答案</label>
+          <input id={`ans-${q.id}`} className="input" style={{ flex: 1, minWidth: 0 }} value={ans} placeholder="资料上没有就空着，交给 AI"
+            onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
+        </div>
+      ) : (
+        <div>
+          <label className="tiny muted" htmlFor={`ans-${q.id}`}>资料答案</label>
+          <textarea id={`ans-${q.id}`} className="input" rows={Math.min(10, Math.max(2, ans.split('\n').length))} value={ans}
+            placeholder="资料上的参考答案（没有就空着，交给 AI）" onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
+        </div>
+      )}
       {q.handwrittenAnswer ? <div className="tiny muted">书上手写的：{q.handwrittenAnswer}（只拿来比对，不采用）</div> : null}
       {expl || q.explanation ? (
         <textarea className="input" rows={2} aria-label="资料上的解析" placeholder="资料上的解析（没有就空着）" value={expl}
