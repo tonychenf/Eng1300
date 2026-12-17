@@ -6,7 +6,13 @@
 //
 // 跨段的大题：后一段的第一部分如果是接着前一段最后一部分往下写的（同一篇阅读、同一组选择题），
 // 模型在那一部分上标 continues: true，这里把它并回去。
+//
+// 资料里的答案（2026-12，用户："我手上的材料里面可能就包含答案了，这块你要解析出来"）：
+//   题后印着的（「答案：B」、题干括号里已经填好的）写进这道题的 answer，解析写进 explanation；
+//   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
+//   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
 import { chatJSON, costOf, mapLimit } from './ai.js';
+import { kindName } from '../import/doc-text.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
 export const SPLIT_CHARS_PER_CALL = 9000;
@@ -37,11 +43,18 @@ export function chunkPages(pages) {
   return out;
 }
 
+/** 拆题提示里、核对页上一页叫什么：照片是"第 N 张照片"，文档是"第 N 段，来自 Word 文档「x.docx」第 k 段"。 */
+export function pageHeader(p) {
+  if (p.source) return `第 ${p.pageNo} 段，来自${kindName(p.source.kind)}「${p.source.filename}」第 ${p.source.part}/${p.source.parts} 段`;
+  return `第 ${p.pageNo} 张照片${Number.isInteger(p.printedPage) ? `，书上第 ${p.printedPage} 页` : ''}`;
+}
+
 export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
   const typeList = types.map((t) => `${t.code}（${t.name}${t.widget === 'choice' ? '，有 A–D 选项' : ''}）`).join('；');
-  const pagesText = chunk.map((p) => `【第 ${p.pageNo} 张照片${Number.isInteger(p.printedPage) ? `，书上第 ${p.printedPage} 页` : ''}】\n${p.text}`).join('\n\n');
+  const pagesText = chunk.map((p) => `【${pageHeader(p)}】\n${p.text}`).join('\n\n');
+  const hasSheet = chunk.some((p) => p.source?.kind === 'xlsx');
   return [
-    `下面是「${subjectName}」资料几页照片识别出来的文字，请拆成大题和题目，只输出 JSON。`,
+    `下面是「${subjectName}」资料的文字（照片识别出来的，或者从 Word / Excel 里读出来的），请拆成大题和题目，只输出 JSON。`,
     `本学科的题型（questionType 只能从这里选，写编号）：${typeList}。`,
     sectionTypes.length ? `大题类别（type 尽量用这些名字之一）：${sectionTypes.join('、')}。` : '',
     prev ? `上一段最后一部分是「${prev.title || prev.type}」（最后一题题号 ${prev.lastNo ?? '无'}）。如果这一段开头是接着它往下写的，第一部分写 "continues": true。` : '',
@@ -49,18 +62,39 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
     '- 题干、选项照原文抄，不要改字、不要补全、不要翻译；看不清的保留原样。',
     '- 选择题的 options 写成 ["A. …","B. …","C. …","D. …"]；不是选择题 options 写 null。',
     '- 阅读、段落填空的原文写进 passage；书上写了本部分题数（如"(1×25)"）就写进 printedCount，没写就 null。',
-    '- 题目旁边有手写的答案就写进 handwrittenAnswer，没有写 null。',
-    '- pageNo 写这道题出自第几张照片（就是上面【第 N 张照片】的 N）。',
+    '- 资料里印着这道题的答案就照抄进 answer：题后的「答案：B」「【答案】B」、表格里的答案列、题干括号里已经填好的选项都算'
+      + '（题干里把填好的答案去掉、留空括号）；选择题只写字母，填空题几个空的答案按顺序用「；」隔开；没有写 null。',
+    '- 资料里有这道题的解析、讲解就照抄进 explanation，没有写 null。答案和解析都不要混进题干。',
+    '- 题目旁边有手写的答案（不是印的）写进 handwrittenAnswer，没有写 null；印的答案写 answer，不写这里。',
+    '- 资料里集中列出的答案（章末、文末的「参考答案」「答案」部分、答案表）不要拆成题，逐题写进顶层的 answerKey：'
+      + 'section 写它对应的大题名称（看不出就写 null），no 写题号，answer 写答案，explanation 写解析（没有写 null），'
+      + 'pageNo 写这张答案表在哪一页或哪一段；'
+      + '「1-5 BCADB」这种要拆开，一题一条。这一段里没有就写 []。',
+    hasSheet ? '- 从 Excel 读出来的部分每一行写成「第 N 行　表头：内容；表头：内容」：一行一般就是一道题，题号列写进 no，选项列拼成 options，'
+      + '表头叫答案、正确答案、参考答案的那一格写进 answer，叫解析的写进 explanation；表头那一行不是题。' : '',
+    '- [图] 表示原文这里有一张图，导入不了；题目要看图才能做的，在 doubt 里写「要看图」。',
+    '- pageNo 写这道题出自哪一页或哪一段（就是上面【第 N …】的 N）。',
     '- 拿不准的地方写进 doubt，一句话说清楚；没有就 null。',
     '- 页眉、页脚、说明文字不是题，不要拆成题。',
     '只输出这个形状：{"sections":[{"type":"…","title":"…","passage":null,"printedCount":null,"continues":false,' +
-      '"questions":[{"no":1,"questionType":"…","stem":"…","options":null,"handwrittenAnswer":null,"pageNo":1,"doubt":null}]}]}',
+      '"questions":[{"no":1,"questionType":"…","stem":"…","options":null,"answer":null,"explanation":null,"handwrittenAnswer":null,"pageNo":1,"doubt":null}]}],' +
+      '"answerKey":[]}',
     '',
     pagesText,
   ].filter(Boolean).join('\n');
 }
 
-/** 校验模型回来的形状。题型不认识、页号不在这一段、字段类型不对都算不合格（抛错、整段重试）。 */
+// 模型照抄示例里的 "…" 就是没给（CLAUDE.md "模型会照抄提示里的 JSON 示例"）
+const textOrNull = (v) => {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const t = String(v).trim();
+  return t && !/^(?:…+|\.{3,}|null|无|没有|none|n\/a)$/i.test(t) ? t : null;
+};
+
+/**
+ * 校验模型回来的形状。题型不认识、页号不在这一段、字段类型不对都算不合格（抛错、整段重试）。
+ * @returns { sections, answerKey }
+ */
 export function validateSplit(data, { typeCodes, pageNos }) {
   if (!data || !Array.isArray(data.sections)) {
     throw bad('split_bad_shape', `拆题结果没有 sections 数组（顶层键：${Object.keys(data || {}).join(',') || '空'}）`);
@@ -83,6 +117,8 @@ export function validateSplit(data, { typeCodes, pageNos }) {
         questionType: q.questionType,
         stem: typeof q.stem === 'string' ? q.stem : '',
         options: q.options && q.options.length ? q.options : null,
+        answer: textOrNull(q.answer),
+        explanation: textOrNull(q.explanation),
         handwrittenAnswer: typeof q.handwrittenAnswer === 'string' && q.handwrittenAnswer.trim() ? q.handwrittenAnswer.trim() : null,
         pageNo,
         doubt: typeof q.doubt === 'string' && q.doubt.trim() ? q.doubt.trim() : null,
@@ -97,7 +133,78 @@ export function validateSplit(data, { typeCodes, pageNos }) {
       questions: qs,
     });
   }
-  return out;
+  // 答案表：没给、不是数组都当没有（它是可缺的，题还在）；一条里题号、答案缺一样就不收
+  const answerKey = [];
+  if (data.answerKey != null && !Array.isArray(data.answerKey)) throw bad('split_bad_shape', `answerKey 不是数组（收到 ${typeof data.answerKey}）`);
+  for (const e of data.answerKey || []) {
+    const no = Number(e?.no);
+    const answer = textOrNull(e?.answer);
+    if (!Number.isInteger(no) || no < 1 || !answer) continue;
+    // 答案表在哪一页：用来先在同一个文件里找题（Word 和 Excel 一起导、两边都有第 2 题时）；给错了就当没给
+    const pageNo = pageNos.includes(Number(e.pageNo)) ? Number(e.pageNo) : null;
+    answerKey.push({ section: textOrNull(e.section), no, answer, explanation: textOrNull(e.explanation), pageNo });
+  }
+  return { sections: out, answerKey };
+}
+
+// 大题名称比对：去掉"一、""第二部分"这类序号和空白，一边包含另一边就算同一部分
+const secName = (x) => String(x || '').normalize('NFKC').replace(/^\s*(?:第\s*[一二三四五六七八九十\d]+\s*(?:部分|大题)|[一二三四五六七八九十]+|[IVX]+|\d+)\s*[、.．:：]?/i, '').replace(/[\s()（）]/g, '');
+function sectionMatches(s, name) {
+  const want = secName(name);
+  if (!want) return false;
+  return [s.title, s.type].some((x) => { const n = secName(x); return n && (n.includes(want) || want.includes(n)); });
+}
+// 两个答案算不算一样（宽一点：空白、全半角、大小写、分隔符不算）
+export const looseSame = (a, b) => {
+  const n = (x) => String(x ?? '').normalize('NFKC').toLowerCase().replace(/[\s/;；,，、|。.]+/g, '');
+  return n(a) !== '' && n(a) === n(b);
+};
+const addDoubt = (q, text) => { q.doubt = q.doubt ? `${q.doubt}；${text}` : text; };
+
+/**
+ * 资料的答案表按题号对回题上。返回对不上的条目（由核对页列出来、人看过点"没问题"）。
+ * 一个题号只有一道题就是它；几部分都有这个题号时按 section 名称挑，挑不出唯一一道就不填、报出来——
+ * 猜错了比没填糟：答案会被当成资料给的，整组确认一点就过去了。
+ */
+export function applyAnswerKey(sections, entries, { docOf = () => null } = {}) {
+  const unmatched = [];
+  for (const e of entries) {
+    let cands = sections.flatMap((s) => s.questions.filter((q) => q.no === e.no).map((q) => ({ s, q })));
+    // 先在答案表所在的那个文件里找（一份 Word 的答案表只管这份 Word 里的题；照片算一份）
+    const doc = e.pageNo != null ? docOf(e.pageNo) : null;
+    if (cands.length > 1 && doc != null) {
+      const same = cands.filter(({ q }) => docOf(q.pageNo) === doc);
+      if (same.length) cands = same;
+    }
+    if (cands.length > 1 && e.section) {
+      const hit = cands.filter(({ s }) => sectionMatches(s, e.section));
+      if (hit.length) cands = hit;
+    }
+    if (cands.length !== 1) {
+      unmatched.push({ section: e.section, no: e.no, answer: e.answer,
+        reason: cands.length ? `几部分都有第 ${e.no} 题，分不清是哪一道` : `拆出来的题里没有第 ${e.no} 题` });
+      continue;
+    }
+    const { q } = cands[0];
+    if (q.answer && !looseSame(q.answer, e.answer)) {
+      addDoubt(q, `题后写的答案是「${q.answer}」，答案表里是「${e.answer}」，不一样`);
+      continue;
+    }
+    q.answer = q.answer || e.answer;
+    if (!q.explanation && e.explanation) q.explanation = e.explanation;
+  }
+  return unmatched;
+}
+
+/** 选择题的资料答案规整成字母（"（B）""b.""Ｂ" → "B"）；规整不出来的原样留着，由体检报出来。 */
+export function normalizeAnswers(sections, choiceCodes) {
+  for (const s of sections) {
+    for (const q of s.questions) {
+      if (!q.answer || !choiceCodes.has(q.questionType)) continue;
+      const t = q.answer.normalize('NFKC').toUpperCase().replace(/[\s()（）.．、。:：【】\[\]]/g, '');
+      if (/^[A-Z]$/.test(t)) q.answer = t;
+    }
+  }
 }
 
 /** 各段拼起来：标了 continues 的接到上一段最后一部分后面（题和原文都接上）。 */
@@ -139,7 +246,7 @@ export async function splitPages(env, { subjectId, subjectName, types, sectionTy
   // 不等前一段拆完：提示里给的是前一段最后一页的页号，续写由合并那一步按 continues 处理。
   const results = await mapLimit(chunks, SPLIT_CONCURRENCY, async (chunk, ci) => {
     const pageNos = chunk.map((p) => p.pageNo);
-    const prev = ci === 0 ? prevSection : { title: '', type: `第 ${chunks[ci - 1].at(-1).pageNo} 张照片的最后一部分`, lastNo: null };
+    const prev = ci === 0 ? prevSection : { title: '', type: `第 ${chunks[ci - 1].at(-1).pageNo} 页的最后一部分`, lastNo: null };
     const prompt = splitPrompt({ subjectName, types, sectionTypes, chunk, prev });
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -157,8 +264,11 @@ export async function splitPages(env, { subjectId, subjectName, types, sectionTy
       }
     }
     throw bad(lastErr?.code === 'split_bad_type' || lastErr?.code?.startsWith?.('split_') ? lastErr.code : 'split_failed',
-      `第 ${pageNos.join('、')} 张照片拆题失败：${lastErr?.message || lastErr}`);
+      `第 ${pageNos.join('、')} 页拆题失败：${lastErr?.message || lastErr}`);
   });
-  const sections = mergeChunks(results);
-  return { sections, cost, calls };
+  const sections = mergeChunks(results.map((r) => r.sections));
+  const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
+  const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey), { docOf: (n) => docOfPage.get(n) ?? null });
+  normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
+  return { sections, answerKeyUnmatched, cost, calls };
 }

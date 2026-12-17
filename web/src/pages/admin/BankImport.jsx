@@ -65,8 +65,11 @@ export default function BankImport() {
   if ((!direct || ok) && !/^-?\d+$/.test(ok)) problems.push('排序依据要是整数（生化按章节号）');
   if (!file) problems.push('选一个文件');
   // 手机上 accept 拦不住相册：选了照片、PDF，当场说，并给一个按钮带着这个文件去「导入资料（拍照）」
-  const isPhotoOrPdf = Boolean(file) && (/^image\//.test(file.type) || file.type === 'application/pdf' || /\.(jpe?g|png|webp|heic|pdf)$/i.test(file.name));
-  if (file && isPhotoOrPdf) problems.push(`「${file.name}」是照片或 PDF，这一页只收题库文件；照片、PDF 走「导入资料（拍照）」`);
+  // Word / Excel 也一样（2026-12）：这门课的管线不收它（新开的课只收 .json）时，带它去导入资料——在那里 AI 拆题、资料上的答案一起读出来
+  const accepts = String(sel?.uploadAccepts || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const isDoc = Boolean(file) && /\.(docx|xlsx|doc|xls)$/i.test(file.name) && !accepts.some((x) => file.name.toLowerCase().endsWith(x));
+  const isPhotoOrPdf = Boolean(file) && (isDoc || /^image\//.test(file.type) || file.type === 'application/pdf' || /\.(jpe?g|png|webp|heic|pdf)$/i.test(file.name));
+  if (file && isPhotoOrPdf) problems.push(`「${file.name}」是${isDoc ? ' Word / Excel 文件' : '照片或 PDF'}，这一页只收题库文件；照片、PDF、Word、Excel 走「导入资料」`);
   else if (file && sel?.uploadAccepts && !file.name.toLowerCase().endsWith(sel.uploadAccepts)) {
     problems.push(`这门课只收 ${sel.uploadAccepts} 文件，你选的是「${file.name}」`);
   }
@@ -127,7 +130,7 @@ export default function BankImport() {
             {direct
               ? '这门课传题库文件（.json，格式同仓库里的题库文件）：题面、答案、采分点都在文件里，编号和排序自动生成。'
               : '生物化学传 Word（.docx）格式的章节习题集；新开的课传题库文件（.json）。英语题来自扫描的历年试卷，已经整理好随系统导入，不在这里上传。'}
-            {' '}书页照片、PDF 不在这里传：用<Link to={`/admin/import/new${form.subjectCode ? `?subject=${form.subjectCode}` : ''}`}>「导入资料（拍照）」</Link>。
+            {' '}书页照片、PDF、Word、Excel 资料不在这里传：用<Link to={`/admin/import/new${form.subjectCode ? `?subject=${form.subjectCode}` : ''}`}>「导入资料」</Link>（AI 拆题，资料上带着的答案一起读出来）。
           </p>
         </div>
 
@@ -158,7 +161,7 @@ export default function BankImport() {
 
         <div className="field">
           <label htmlFor="imp-file">原始资料</label>
-          <input id="imp-file" ref={fileRef} type="file" className="input" accept={sel?.uploadAccepts || '.docx'}
+          <input id="imp-file" ref={fileRef} type="file" className="input" accept={[...new Set([sel?.uploadAccepts || '.docx', '.docx', '.xlsx'])].join(',')}
             disabled={Boolean(busy)}
             onChange={(e) => { setFile(e.target.files?.[0] || null); setPreview(null); }} />
           <p className="tiny faint" style={{ marginTop: 4 }}>
@@ -173,7 +176,7 @@ export default function BankImport() {
         {isPhotoOrPdf && !result ? (
           <button className="btn" data-testid="imp-to-photos"
             onClick={() => navigate(`/admin/import/new${form.subjectCode ? `?subject=${form.subjectCode}` : ''}`, { state: { files: [file] } })}>
-            用这张去「导入资料（拍照）」
+            {isDoc ? '用这个文件去「导入资料」' : '用这张去「导入资料」'}
           </button>
         ) : null}
 

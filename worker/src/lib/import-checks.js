@@ -75,15 +75,19 @@ export function checkDraft(draft, pages = [], types = {}) {
     if (p.status === '失败') add(`page-failed:${p.pageNo}`, 'failed', 'page', `第 ${p.pageNo} 张照片识别失败${p.error ? `（${p.error}）` : ''}，请重拍这一页`, { pageNo: p.pageNo, level: 'red' });
   }
 
-  // 每页：乱码、字数偏少（不是最后一页）、第二遍识别不一致
-  const med = median(pages.map((p) => String(p.text || '').replace(/\s+/g, '').length));
-  const lastNo = pages.length ? Math.max(...pages.map((p) => p.pageNo)) : 0;
+  // 每页：乱码、字数偏少（不是最后一页）、第二遍识别不一致。
+  // Word / Excel 读出来的段（p.source）不是认出来的字：字数多少是切段切出来的，不比；乱码照查（原文里就有 □ 也该看一眼）
+  const photos = pages.filter((p) => !p.source);
+  const med = median(photos.map((p) => String(p.text || '').replace(/\s+/g, '').length));
+  const lastNo = photos.length ? Math.max(...photos.map((p) => p.pageNo)) : 0;
   for (const p of pages) {
     if (p.status !== '已识别') continue;
+    const name = p.source ? `第 ${p.pageNo} 段（「${p.source.filename}」）` : `第 ${p.pageNo} 张照片`;
     const lines = String(p.text || '').split('\n');
     lines.forEach((ln, i) => {
-      if (GARBLED.test(ln)) add(`garbled:${p.pageNo}:${i}`, 'garbled', 'page', `第 ${p.pageNo} 张照片第 ${i + 1} 行有乱码或看不清的字：${ln.slice(0, 40)}`, { pageNo: p.pageNo, line: i });
+      if (GARBLED.test(ln)) add(`garbled:${p.pageNo}:${i}`, 'garbled', 'page', `${name}第 ${i + 1} 行有乱码或看不清的字：${ln.slice(0, 40)}`, { pageNo: p.pageNo, line: i });
     });
+    if (p.source) continue;
     const chars = String(p.text || '').replace(/\s+/g, '').length;
     if (med > 0 && chars < med / 2 && p.pageNo !== lastNo) {
       add(`short:${p.pageNo}`, 'short', 'page', `第 ${p.pageNo} 张照片只认出 ${chars} 个字，不到其他页的一半，可能漏了内容`, { pageNo: p.pageNo });
@@ -93,8 +97,12 @@ export function checkDraft(draft, pages = [], types = {}) {
     }
   }
 
-  // 每个大题：题号连续、题量对得上、选项齐全、段落填空的空号
+  // 每个大题：题号连续、题量对得上、选项齐全、段落填空的空号。
+  // 换了一个文件（Word 之后接着 Excel、照片之后接着 Word）题号重新从 1 编是正常的：同一部分里也按新的一份重新数
+  const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
+  const docOf = (q) => docOfPage.get(q.pageNo) ?? null;
   let prevLast = null;
+  let prevDoc = null;
   for (const [si, s] of (draft.sections || []).entries()) {
     const qs = s.questions || [];
     const where = `第 ${si + 1} 部分「${s.title || s.type}」`;
@@ -105,6 +113,9 @@ export function checkDraft(draft, pages = [], types = {}) {
     let unnumbered = 0;
     for (let k = 0; k < qs.length; k++) {
       const q = qs[k];
+      const doc = docOf(q);
+      if (prevDoc !== null && doc !== null && doc !== prevDoc) { prevNo = null; seen = false; unnumbered = 0; prevLast = null; }
+      if (doc !== null) prevDoc = doc;
       if (!Number.isInteger(q.no)) {
         add(`no-missing:${q.id}`, 'number', 'question', `${where}有一道题没认出题号`, { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
         seen = true;
@@ -144,6 +155,14 @@ export function checkDraft(draft, pages = [], types = {}) {
         if ((q.options || []).length !== 4 || lack.length || dup.length) {
           add(`options:${q.id}`, 'options', 'question',
             `第 ${q.no} 题的选项不齐（认出 ${(q.options || []).length} 个${lack.length ? `，缺 ${lack.join('、')}` : ''}${dup.length ? `，${[...new Set(dup)].join('、')} 重复` : ''}）`,
+            { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
+        }
+      }
+      // 资料上的答案（拆题时读出来的）：选择题要是选项里的一个字母，不然出答案时用不上它
+      if (t.widget === 'choice' && q.answer) {
+        const letters = optionLetters(q.options).filter(Boolean);
+        if (!/^[A-Z]$/.test(q.answer) || (letters.length && !letters.includes(q.answer))) {
+          add(`answer:${q.id}`, 'answer', 'question', `第 ${q.no} 题资料上的答案是「${q.answer}」，不是选项里的一个字母（改对它，或者清空交给 AI）`,
             { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
         }
       }

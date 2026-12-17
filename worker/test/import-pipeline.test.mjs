@@ -1,7 +1,7 @@
 // AI 拆题导入的纯函数（改进阶段 2 第三期）：体检规则逐条、拆题结果校验与跨段并回、读页码、草稿拼题库文件。纯 node。
 // 每条体检规则一个故意做坏的样本；好样本（转写稿原样拆出来的）一条都不该报——不报假警。
 import { checkDraft, pageQuickIssues, optionLetters, blankNumbers, altDiffs } from '../src/lib/import-checks.js';
-import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL } from '../src/lib/import-split.js';
+import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, normalizeAnswers, pageHeader, splitPrompt } from '../src/lib/import-split.js';
 import { takePrintedPage } from '../src/lib/import-queue.js';
 import { draftToGroupFile } from '../src/routes/admin-import-jobs.js';
 import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
@@ -102,7 +102,7 @@ console.log('== 小工具 ==');
 console.log('== 拆题结果校验、分段、并回 ==');
 {
   const ok = { sections: [{ type: '选择填空', title: 't', questions: [{ no: 1, questionType: 'single_choice', stem: 's', options: ['A. a', 'B. b', 'C. c', 'D. d'], pageNo: 3 }] }] };
-  check('合格的收下', validateSplit(ok, { typeCodes: ['single_choice'], pageNos: [3] })[0].questions[0].no, 1);
+  check('合格的收下', validateSplit(ok, { typeCodes: ['single_choice'], pageNos: [3] }).sections[0].questions[0].no, 1);
   const err = (data) => { try { validateSplit(data, { typeCodes: ['single_choice'], pageNos: [3] }); return 'no error'; } catch (e) { return e.code; } };
   check('没有 sections → split_bad_shape', err({ foo: 1 }), 'split_bad_shape');
   check('题型不在本学科 → split_bad_type', err({ sections: [{ questions: [{ ...ok.sections[0].questions[0], questionType: 'x' }] }] }), 'split_bad_type');
@@ -127,6 +127,85 @@ console.log('== 草稿拼成题库文件 ==');
   check('没有题的部分不进题库文件', f.sections.length, 1);
   check('答案状态缺答案（等出答案那一步）', f.answerState, '缺答案');
   check('选择题、按采分点批的不带空；拼写给一个空', f.sections[0].questions.map((q) => (q.items || []).length), [0, 1, 0]);
+}
+
+console.log('== 资料上的答案：拆题读出来、答案表对回题上（2026-12）==');
+{
+  const base = { no: 1, questionType: 'single_choice', stem: 's', options: ['A. a', 'B. b', 'C. c', 'D. d'], pageNo: 3 };
+  const v = validateSplit({ sections: [{ type: 't', questions: [{ ...base, answer: ' B ', explanation: '因为…' }, { ...base, no: 2, answer: '…', explanation: 'null' }] }],
+    answerKey: [{ section: '一、选择题', no: 5, answer: 'C' }, { no: 'x', answer: 'D' }, { no: 6, answer: '' }] }, { typeCodes: ['single_choice'], pageNos: [3] });
+  check('题上的答案、解析收下（去掉前后空白）', [v.sections[0].questions[0].answer, v.sections[0].questions[0].explanation], ['B', '因为…']);
+  check('照抄示例的"…"、写成 null 的当没给', [v.sections[0].questions[1].answer, v.sections[0].questions[1].explanation], [null, null]);
+  check('答案表：题号、答案缺一样的不收', v.answerKey, [{ section: '一、选择题', no: 5, answer: 'C', explanation: null, pageNo: null }]);
+  const err = (() => { try { validateSplit({ sections: [], answerKey: 'B' }, { typeCodes: [], pageNos: [] }); return 'no error'; } catch (e) { return e.code; } })();
+  check('answerKey 不是数组 → split_bad_shape（整段重试）', err, 'split_bad_shape');
+  check('没给 answerKey 也行（照片拆题的老回复）', validateSplit({ sections: [] }, { typeCodes: [], pageNos: [] }).answerKey, []);
+
+  const mk = () => [
+    { type: '单项选择', title: '一、单项选择题', questions: [{ no: 1 }, { no: 2 }, { no: 3, answer: 'A' }] },
+    { type: '完形填空', title: '二、完形填空', questions: [{ no: 1 }, { no: 4 }] },
+  ];
+  let secs = mk();
+  let un = applyAnswerKey(secs, [{ no: 2, answer: 'C' }, { no: 4, answer: 'D', explanation: '解' }]);
+  check('题号只有一道：直接填上（解析一起）', [secs[0].questions[1].answer, secs[1].questions[1].answer, secs[1].questions[1].explanation, un.length], ['C', 'D', '解', 0]);
+  secs = mk();
+  un = applyAnswerKey(secs, [{ no: 1, answer: 'B' }]);
+  check('几部分都有第 1 题、没写哪一部分：不猜，报出来', [secs[0].questions[0].answer ?? null, secs[1].questions[0].answer ?? null, un[0]?.reason], [null, null, '几部分都有第 1 题，分不清是哪一道']);
+  secs = mk();
+  un = applyAnswerKey(secs, [{ section: '第二部分 完形填空', no: 1, answer: 'B' }]);
+  check('写了哪一部分：按名称挑出唯一的那道', [secs[0].questions[0].answer ?? null, secs[1].questions[0].answer, un.length], [null, 'B', 0]);
+  secs = mk();
+  un = applyAnswerKey(secs, [{ no: 9, answer: 'B' }]);
+  check('没有这道题：报出来', un[0]?.reason, '拆出来的题里没有第 9 题');
+  secs = mk();
+  applyAnswerKey(secs, [{ no: 3, answer: 'C' }, { no: 2, answer: 'a' }]);
+  check('题后写的和答案表不一样：不改，写进可疑', [secs[0].questions[2].answer, /题后写的答案是「A」，答案表里是「C」/.test(secs[0].questions[2].doubt)], ['A', true]);
+  // Word 和 Excel 一起导：两份里都有第 2 题、大题名也一样，Word 末尾的答案表只管 Word 里的题
+  const two = () => [{ title: '单项选择题', questions: [{ no: 2, pageNo: 1 }, { no: 2, pageNo: 2 }, { no: 2, pageNo: 3 }] }];
+  const docOf = (n) => ({ 1: 'docx:a.docx', 2: 'xlsx:b.xlsx', 3: 'docx:a.docx' })[n] ?? null;
+  secs = two();
+  un = applyAnswerKey(secs, [{ section: '单项选择题', no: 2, answer: 'B', pageNo: 2 }], { docOf });
+  check('答案表在 Excel 那段：只在 Excel 里找，填进那道', [...secs[0].questions.map((q) => q.answer ?? null), un.length], [null, 'B', null, 0]);
+  secs = two();
+  un = applyAnswerKey(secs, [{ section: '单项选择题', no: 2, answer: 'B', pageNo: 1 }], { docOf });
+  check('同一份 Word 的两段里都有第 2 题：照样分不清、不猜', [...secs[0].questions.map((q) => q.answer ?? null), un.length], [null, null, null, 1]);
+  secs = two();
+  un = applyAnswerKey(secs, [{ section: '单项选择题', no: 2, answer: 'B' }], { docOf });
+  check('答案表没说在哪页：不按文件挑，分不清就报', un.length, 1);
+  check('answerKey 的 pageNo 不在这一段就当没给', validateSplit({ sections: [], answerKey: [{ no: 1, answer: 'B', pageNo: 9 }, { no: 2, answer: 'C', pageNo: 1 }] },
+    { typeCodes: [], pageNos: [1] }).answerKey.map((e) => e.pageNo), [null, 1]);
+  secs = [{ questions: [{ no: 1, answer: 'b' }] }];
+  applyAnswerKey(secs, [{ no: 1, answer: 'B' }]);
+  check('一样的（大小写不算）不算冲突', secs[0].questions[0].doubt ?? null, null);
+
+  const ns = [{ questions: [{ questionType: 'sc', answer: '（b）' }, { questionType: 'sc', answer: 'Ｃ.' }, { questionType: 'sc', answer: 'AB' }, { questionType: 'fill', answer: 'b' }] }];
+  normalizeAnswers(ns, new Set(['sc']));
+  check('选择题答案规整成一个字母；规整不出来的、不是选择题的原样', ns[0].questions.map((q) => q.answer), ['B', 'C', 'AB', 'b']);
+
+  const types = { single_choice: { widget: 'choice' } };
+  const q = { id: 'q1', no: 1, questionType: 'single_choice', stem: 's', options: ['A. a', 'B. b', 'C. c', 'D. d'], pageNo: 1 };
+  const rules = (ans) => checkDraft({ sections: [{ type: 't', questions: [{ ...q, answer: ans }] }] }, [], types).filter((i) => i.rule === 'answer').length;
+  check('体检：选择题资料答案是选项里的字母 → 不报；E、AB → 报', [rules('B'), rules('E'), rules('AB'), rules(null)], [0, 1, 1, 0]);
+
+  check('页名：照片', pageHeader({ pageNo: 2, printedPage: 121 }), '第 2 张照片，书上第 121 页');
+  check('页名：文档', pageHeader({ pageNo: 3, source: { kind: 'xlsx', filename: '题.xlsx', part: 1, parts: 2 } }), '第 3 段，来自Excel 表格「题.xlsx」第 1/2 段');
+  const pr = (pages) => splitPrompt({ subjectName: 'S', types: [], sectionTypes: [], chunk: pages, prev: null });
+  check('有 Excel 的段：提示里讲表头怎么用；只有照片的不讲',
+    [pr([{ pageNo: 1, text: 'x', source: { kind: 'xlsx', filename: 'a.xlsx', part: 1, parts: 1 } }]).includes('从 Excel 读出来的部分'), pr([{ pageNo: 1, text: 'x' }]).includes('从 Excel 读出来的部分')], [true, false]);
+  check('提示要了答案、解析、答案表', ['"answer":null', '"explanation":null', '"answerKey":[]'].every((k) => pr([{ pageNo: 1, text: 'x' }]).includes(k)), true);
+
+  // 文档的段不比字数（字数是切段切出来的），照片照比
+  const pages = [{ pageNo: 1, text: 'x'.repeat(1000), status: '已识别' }, { pageNo: 2, text: 'x'.repeat(100), status: '已识别', source: { filename: 'a.docx' } },
+    { pageNo: 3, text: 'x'.repeat(100), status: '已识别' }, { pageNo: 4, text: 'x'.repeat(1000), status: '已识别' }];
+  check('字数偏少：只报照片那页', checkDraft({ sections: [] }, pages, {}).filter((i) => i.rule === 'short').map((i) => i.pageNo), [3]);
+
+  // 题号：换了一个文件重新从 1 编不算跳号；同一个文件里从 3 跳回 1 照报
+  const twoDocs = [{ pageNo: 1, text: 'x', status: '已识别', source: { kind: 'docx', filename: 'a.docx' } },
+    { pageNo: 2, text: 'x', status: '已识别', source: { kind: 'xlsx', filename: 'b.xlsx' } }];
+  const nums = (pg) => ({ sections: [{ type: 't', title: '单项选择题', questions: [1, 2, 3, 1, 2].map((no, i) => ({ id: `q${i}`, no, pageNo: pg(i), questionType: 'x', options: null })) }] });
+  const numRules = (d) => checkDraft(d, twoDocs, {}).filter((i) => i.rule === 'number').map((i) => i.id.split(':')[0]);
+  check('Word 的 1–3 接着 Excel 的 1–2（同一部分）：不报', numRules(nums((i) => (i < 3 ? 1 : 2))), []);
+  check('同一份 Word 里从 3 跳回 1：照报', numRules(nums(() => 1)), ['no-gap']);
 }
 
 console.log(`\n== 小结: ${pass} 通过, ${fail} 失败 ==`);

@@ -4,6 +4,7 @@
 import { chromium } from 'playwright';
 import { chromePath } from './lib/chrome.mjs';
 import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
+import { makeDocx, makeXlsx, SAMPLE_DOCX_BODY, SAMPLE_XLSX_SHEETS } from './lib/office-fixtures.mjs';
 
 const BASE = process.env.UI_BASE;
 let pass = 0, fail = 0;
@@ -56,6 +57,22 @@ function makePdf(n) {
   out += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out, 'latin1');
 }
+// Word / Excel 样例里该读出来的答案，从样例现算：题后的「答案：X」、文末「参考答案」下的「N. X」、Excel 的答案列
+const DOC_ANS = (() => {
+  const out = {};
+  let no = 0, inKey = false;
+  for (const b of SAMPLE_DOCX_BODY) {
+    if (typeof b === 'object' && b.numId) { no++; continue; }
+    if (/^参考答案/.test(b)) { inKey = true; continue; }
+    const k = inKey && b.match(/^(\d+)\.\s*([A-D])$/);
+    if (k) { out[k[1]] = k[2]; continue; }
+    const a = b.match(/^答案[:：]\s*([A-D])/);
+    if (a) out[no] = a[1];
+  }
+  return Object.keys(out).sort((x, y) => x - y).map((k) => out[k]);
+})();
+const DOC_EXPL = SAMPLE_DOCX_BODY.find((b) => typeof b === 'string' && /^解析[:：]/.test(b)).replace(/^解析[:：]\s*/, '');
+const XLSX_ANS = (() => { const [h, ...rows] = SAMPLE_XLSX_SHEETS[0].rows; const i = h.indexOf('答案'); return rows.map((r) => r[i]); })();
 const tick = (page) => page.evaluate((u) => fetch(`${u}/cdn-cgi/local/scheduled?cron=*+*+*+*+*`).then((r) => r.status), BASE);
 
 const browser = await chromium.launch({ executablePath: chromePath() });
@@ -172,7 +189,7 @@ try {
     // 传一张原书答案页：第 3–7 题，第 3 题书上是 C（第 2 题刚改成 B，不放进去）
     await page.locator('[data-testid="answers-page-file"]').setInputFiles({ name: '答案页.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBANS:3-7:A:C@3') });
     check(`${label}｜答案页比上 5 题、不一致 1 题`, await shows(page.locator('text=/比上 5 题：一致 4 题，不一致 1 题/'), 20000), true);
-    check(`${label}｜第 3 题排到前面、疑点是和原书不一致`, (await shows(card)) && /原书答案页是「C」/.test(await page.locator('[data-testid="answers-reason"]').first().innerText()), true);
+    check(`${label}｜第 3 题排到前面、疑点是和原书不一致`, (await shows(card)) && /原书上的答案是「C」/.test(await page.locator('[data-testid="answers-reason"]').first().innerText()), true);
     check(`${label}｜与原书一致率显示出来`, /一致 80\.0%/.test(await page.locator('[data-testid="answers-book-rate"]').innerText()), true);
     await okBtn.click();
     check(`${label}｜点「对」→ 第 3 题确认了`, await shows(page.locator('text=第 3 题已确认')), true);
@@ -189,6 +206,62 @@ try {
     const md = await dl.createReadStream().then(async (st) => { let t = ''; for await (const c of st) t += c; return t; });
     if (!/\.md$/.test(dl.suggestedFilename())) console.log(`    （下载的文件名：${dl.suggestedFilename()}）`);
     check(`${label}｜下载核对单：Markdown、每题一行`, `${/\.md$/.test(dl.suggestedFilename())}/${md.startsWith('# 答案核对单')}/${md.split('\n').filter((l) => /^\| (?!题 |---)/.test(l)).length}`, `true/true/${N}`);
+
+    // ---- Word / Excel（2026-12）：只在 PC 宽度走一遍。读成文字、不用识别，资料上的答案读进核对页，入库后按资料出答案 ----
+    if (width === 1280) {
+      await page.goto(`${BASE}/admin/bank`, { waitUntil: 'networkidle' });
+      await page.locator('[data-testid="bank-import-photos"]').click();
+      await page.selectOption('#imp-subject', 'pubeng');
+      // 老格式 .doc：当场说清要另存为 .docx，不加进来
+      await page.setInputFiles('[data-testid="import-files"]', { name: '老格式.doc', mimeType: 'application/msword',
+        buffer: Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(504)]) });
+      check('PC｜老版本 .doc：说清另存为 .docx、没加进来',
+        `${await shows(page.locator('text=/另存为.*\\.docx/'))}/${await page.locator('[data-testid="import-doc"]').count()}`, 'true/0');
+      // 页面读完就清空选择框（好再选同一个文件），所以在 change 那一刻记下进来的文件名
+      await page.locator('[data-testid="import-files"]').evaluate((el) => {
+        window.__picked = [];
+        el.addEventListener('change', () => { window.__picked.push(...[...el.files].map((f) => f.name)); }, { capture: true });
+      });
+      await page.setInputFiles('[data-testid="import-files"]', [
+        { name: '单元练习.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from(makeDocx(SAMPLE_DOCX_BODY, { numbering: true })) },
+        { name: '选择题.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(makeXlsx(SAMPLE_XLSX_SHEETS)) },
+      ]);
+      // 先证明两份文件真的进了 input（setInputFiles 失败时不抛错，见 CLAUDE.md）
+      check('PC｜两份文件进了选择框', await page.evaluate(() => window.__picked.join(',')), '单元练习.docx,选择题.xlsx');
+      const docTiles = page.locator('[data-testid="import-doc"]');
+      check('PC｜Word、Excel 各列成一块，写着分成几段、已读出（不是照片的"清楚"）',
+        `${await shows(docTiles.nth(1))}/${await docTiles.count()}/${(await page.locator('[data-testid="import-doc-summary"]').allInnerTexts()).map((t) => /分成 1 段/.test(t)).join(',')}/${(await page.locator('[data-testid="import-qc"]').allInnerTexts()).join(',')}`,
+        'true/2/true,true/注意,已读出');
+      check('PC｜Word 里有图：提醒导入不了', /图/.test(await docTiles.first().innerText()), true);
+      const start = page.locator('[data-testid="import-start"]');
+      check('PC｜没有照片：按钮是「开始拆题」、按得动', `${(await start.innerText()).trim()}/${await start.isEnabled()}`, '开始拆题/true');
+      await start.click();
+      await page.waitForURL(/\/admin\/import\/imp-/, { timeout: 30000 });
+      check('PC｜开始后直接是识别中（不排队识别）', (await page.locator('[data-testid="import-status"]').innerText()).trim(), '识别中');
+      await tick(page);
+      const review = page.locator('[data-testid="import-review"]');
+      check('PC｜醒来一次就拆完，变成逐段核对', await shows(review, 20000), true);
+      check('PC｜第 1 段写明来自哪个 Word', /第 1 段 · Word.*「单元练习\.docx」第 1\/1 段/.test(await page.locator('[data-testid="review-page-title"]').innerText()), true);
+      const dq = page.locator('[data-testid="review-question"]');
+      check(`PC｜Word 拆出 ${DOC_ANS.length} 道，资料答案（题后的和文末答案表的）都读进来了`,
+        (await dq.locator('[data-testid="review-answer"]').evaluateAll((els) => els.map((e) => e.value))).join(','), DOC_ANS.join(','));
+      check('PC｜题后的解析也读进来了', await dq.first().locator('[data-testid="review-explanation"]').inputValue(), DOC_EXPL);
+      check('PC｜文档的段没有「重拍」', await page.locator('[data-testid="review-retake"]').count(), 0);
+      await page.locator('[data-testid="review-next"]').click();
+      check('PC｜第 2 段是 Excel，答案列读进来了（Word 的答案表没串过来）',
+        `${/Excel.*「选择题\.xlsx」/.test(await page.locator('[data-testid="review-page-title"]').innerText())}/${(await dq.locator('[data-testid="review-answer"]').evaluateAll((els) => els.map((e) => e.value))).join(',')}`,
+        `true/${XLSX_ANS.join(',')}`);
+      // 带图的那道标了可疑（要看图）：只看有可疑处的页 → 这页没问题 → 入库
+      await page.locator('[data-testid="review-only-issues"]').check();
+      check('PC｜带图的题标成可疑（要看图）', await shows(page.locator('[data-testid="review-issue"]', { hasText: '要看图' })), true);
+      await page.locator('[data-testid="review-page-ok"]').click();
+      const commitBtn = page.locator('[data-testid="review-commit"]');
+      check('PC｜可疑处清零、可以入库', (await shows(page.locator('[data-testid="review-head"]', { hasText: '还剩 0 处可疑' }))) && await commitBtn.isEnabled(), true);
+      await commitBtn.click();
+      const ND = DOC_ANS.length + XLSX_ANS.length;
+      check(`PC｜入库 ${ND} 道、AI 出答案时 ${ND} 道都按资料上的答案出`,
+        await shows(page.locator(`text=/已入库 ${ND} 道题；AI 生成了 ${ND} \\/ ${ND} 道.*其中 ${ND} 道按资料上的答案出/`), 20000), true);
+    }
 
     check(`${label}｜整个过程没有页面报错`, errors.join(' | ') || '无', '无');
     await ctx.close();

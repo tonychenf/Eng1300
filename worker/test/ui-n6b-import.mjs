@@ -71,7 +71,8 @@ try {
     const hint = page.locator('[data-testid="subject-hint"]');
     check(`${label}｜选了生化，提示看得见、说的是 Word 章节习题集`,
       (await hint.isVisible()) && (await hint.innerText()).includes('Word'), true);
-    check(`${label}｜选了生化，文件框只收 .docx`, await page.locator('#imp-file').getAttribute('accept'), '.docx');
+    // 生化的管线收 .docx（按题库格式解析）；.xlsx 也让选，选了带去「导入资料」（2026-12）
+    check(`${label}｜选了生化，文件框收 .docx，外加 .xlsx`, await page.locator('#imp-file').getAttribute('accept'), '.docx,.xlsx');
     await page.fill('#imp-gid', gid);
     await page.fill('#imp-label', `浏览器实测 ${label}`);
     await page.fill('#imp-order', String(width));

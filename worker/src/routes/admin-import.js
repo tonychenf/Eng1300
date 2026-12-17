@@ -321,8 +321,9 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
   }
 
   const { results: rows } = await db.prepare(
-    `SELECT question_id, ord, question_type, stem, options
-       FROM questions WHERE exam_id = ? AND answer_state = '缺答案' ORDER BY ord`
+    `SELECT q.question_id, q.ord, q.question_type, q.stem, q.options, q.answer_explanation, f.book_answer
+       FROM questions q LEFT JOIN answer_review_flags f ON f.question_id = q.question_id
+      WHERE q.exam_id = ? AND q.answer_state = '缺答案' ORDER BY q.ord`
   ).bind(examId).all();
   if (!rows.length) {
     return c.json({ ok: true, generated: 0, failures: [], message: '这一章没有缺答案的题' });
@@ -350,6 +351,10 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
     stem: r.stem,
     options: (() => { try { return r.options ? JSON.parse(r.options) : null; } catch { return null; } })(),
     items: itemsBy.get(r.question_id) || [],
+    // 资料上的答案（导入时读出来的，存在 book_answer）：出答案以它为准（ai-answer.js 的 materialLines）。
+    // 资料的解析入库时已经写进 answer_explanation，有它就不让 AI 的解析盖掉
+    materialAnswer: r.book_answer || null,
+    materialExplanation: r.book_answer && r.answer_explanation ? r.answer_explanation : null,
   }));
 
   const prompt = await db.prepare(
@@ -390,18 +395,20 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
   for (const g of generated) {
     // 解析为空时**不要覆盖**已有的 answer_explanation：校对时人工写过一段，
     // 重跑一次 AI 就把它抹掉，属于"这次失败改变了用户要的结果"。
-    if (g.explanation) {
+    // 答案原样取自资料的（选择题字母、简答）记来源 OFFICIAL；AI 照资料拆成各空、采分点的仍记 AI——拆的那一步是模型做的
+    const source = g.fromMaterial ? 'OFFICIAL' : 'AI';
+    if (g.explanation && !byId.get(g.questionId)?.materialExplanation) {
       st.push(db.prepare(
         `UPDATE questions SET answer = ?, answer_explanation = ?, answer_state = '待核',
-                answer_source = 'AI', answer_reviewed_by = NULL, answer_reviewed_at = NULL
+                answer_source = ?, answer_reviewed_by = NULL, answer_reviewed_at = NULL
           WHERE question_id = ?`
-      ).bind(g.answer, g.explanation, g.questionId));
+      ).bind(g.answer, g.explanation, source, g.questionId));
     } else {
       st.push(db.prepare(
-        `UPDATE questions SET answer = ?, answer_state = '待核', answer_source = 'AI',
+        `UPDATE questions SET answer = ?, answer_state = '待核', answer_source = ?,
                 answer_reviewed_by = NULL, answer_reviewed_at = NULL
           WHERE question_id = ?`
-      ).bind(g.answer, g.questionId));
+      ).bind(g.answer, source, g.questionId));
     }
     if (g.items && g.newItems) {
       // AI 新拆出来的采分点：先清掉这道题的采分点再插，同一道题的删和插放在一个 batch 里——
@@ -473,6 +480,8 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
     purpose: settings._usedPurpose || wantPurpose,
     purposeFellBack: Boolean(settings._fallback),
     withoutExplanation,
+    // 资料上带着答案的有几道（按资料出的答案）
+    withMaterialAnswer: questions.filter((q) => q.materialAnswer).length,
     // 名词解释、问答这类按采分点判的题，AI 拆出了采分点的有几道（校对时逐条看、可增删）
     withNewPoints: generated.filter((g) => g.newItems).length,
     withKnowledgePoints: knowledgePointsFailed ? null : kpWanted.length,
@@ -482,6 +491,7 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
     // 说清楚这些答案还不能用。界面上要显眼——"AI 生成完了"很容易被读成"可以发布了"。
     message: `生成了 ${generated.length} 道的候选答案，全部落在「待核」——` +
       `逐题人工确认之后才能发布。` +
+      (questions.some((q) => q.materialAnswer) ? `其中 ${questions.filter((q) => q.materialAnswer).length} 道资料上带着答案，按资料的答案出。` : '') +
       (failures.length ? `另有 ${failures.length} 道没生成出来，仍是缺答案。` : '') +
       (withoutExplanation.length ? `其中 ${withoutExplanation.length} 道只有答案、没有解析。` : '') +
       (generated.some((g) => g.newItems)

@@ -1,7 +1,8 @@
 // AI 拆题导入的接口（改进阶段 2 第三期，PRD 7.1）。挂在 /api/admin/import 下，只有超级管理员能用。
 //
 //   POST   /jobs                         建任务（选学科、起名）
-//   PUT    /jobs/:id/pages/:no           传一页（浏览器压好的 JPEG data URL）→ 放进 KV 排队，D1 只记键
+//   PUT    /jobs/:id/pages/:no           传一页（浏览器压好的 JPEG data URL）→ 放进 KV 排队，D1 只记键；
+//                                         或者 Word / Excel 读出来的一段文字（{ text, source }）→ 直接"已识别"，不走读图模型
 //   DELETE /jobs/:id/pages/:no           上传中删一页
 //   POST   /jobs/:id/start               开始识别（带预估花费；本月到上限要明说继续）
 //   GET    /jobs、/jobs/:id              列表、进度 + 草稿 + 可疑处
@@ -26,7 +27,10 @@ export const importJobsRouter = new Hono();
 
 const bad = (c, status, error, message, extra = {}) => c.json({ error, message, ...extra }, status);
 const BATCH = 40;
-const EDITABLE = ['stem', 'options', 'no', 'questionType'];
+const EDITABLE = ['stem', 'options', 'no', 'questionType', 'answer', 'explanation'];
+// Word / Excel 读出来的一段：浏览器里按 doc-text.js 切好（一段不超过 2500 字），这里留点余量
+const MAX_TEXT_PAGE = 4000;
+const DOC_KINDS = ['docx', 'xlsx'];
 // 入库之前（核对完）都能放弃；识别中、拆题中也能（排队的图一并删掉）
 const ABANDONABLE = ['上传中', '待识别', '识别中', '拆题中', '待核对', '失败'];
 
@@ -46,6 +50,27 @@ function parseImage(raw) {
   if (m[2].length * 0.75 > IMPORT_LIMITS.maxImageBytes) return { error: `压缩后的图片超过 ${IMPORT_LIMITS.maxImageBytes / 1048576}MB` };
   return { image };
 }
+/** 文档读出来的一段：文字 + 来自哪个文件的第几段。形状不对就说清楚。 */
+function parseTextPage(body) {
+  const text = typeof body?.text === 'string' ? body.text.replace(/\r\n?/g, '\n').trim() : '';
+  if (!text) return { error: '这一段没有文字' };
+  if (text.length > MAX_TEXT_PAGE) return { error: `一段最多 ${MAX_TEXT_PAGE} 字，这一段 ${text.length} 字（浏览器那边该切得更细）` };
+  const src = body.source || {};
+  const kind = String(src.kind || '');
+  if (!DOC_KINDS.includes(kind)) return { error: `source.kind 要是 ${DOC_KINDS.join(' / ')}` };
+  const filename = String(src.filename || '').trim().slice(0, 120);
+  if (!filename) return { error: '缺 source.filename（哪个文件）' };
+  const part = Number(src.part);
+  const parts = Number(src.parts);
+  if (!Number.isInteger(part) || !Number.isInteger(parts) || part < 1 || parts < part) return { error: 'source.part / parts 要是 1 起的整数，part 不大于 parts' };
+  return { text, source: { kind, filename, part, parts } };
+}
+
+/** 一页的来源：照片页是 null。 */
+export const sourceOf = (row) => (row?.src_kind ? { kind: row.src_kind, filename: row.src_filename, part: row.src_part, parts: row.src_parts } : null);
+const PAGE_SOURCE_JOIN = `LEFT JOIN import_page_sources ps ON ps.job_id = p.job_id AND ps.page_no = p.page_no`;
+const PAGE_SOURCE_COLS = `ps.kind AS src_kind, ps.filename AS src_filename, ps.part AS src_part, ps.parts AS src_parts`;
+
 function findQuestion(draft, qid) {
   for (const [si, s] of draft.sections.entries()) {
     const qi = s.questions.findIndex((q) => q.id === qid);
@@ -60,13 +85,18 @@ export function issuesOf(job, pages, types) {
   const typeMap = Object.fromEntries(types.map((t) => [t.code, t]));
   const pageInfo = pages.map((p) => {
     const iss = p.issues_json ? JSON.parse(p.issues_json) : {};
-    return { pageNo: p.page_no, printedPage: p.printed_page, text: p.text, status: p.status, error: p.error, altDiffs: iss.altDiffs || [] };
+    return { pageNo: p.page_no, printedPage: p.printed_page, text: p.text, status: p.status, error: p.error, altDiffs: iss.altDiffs || [], source: sourceOf(p) };
   });
   const list = checkDraft(job.draft, pageInfo, typeMap);
   for (const [si, s] of job.draft.sections.entries()) {
     for (const q of s.questions) {
       if (q.doubt) list.push({ id: `doubt:${q.id}`, rule: 'doubt', scope: 'question', level: 'yellow', qid: q.id, sectionIdx: si, pageNo: q.pageNo, message: `第 ${q.no ?? '?'} 题：${q.doubt}` });
     }
+  }
+  // 资料的答案表里对不上题的（题号找不到、几部分都有这个题号分不清）：整份一条条列出来，人看过点"没问题"（要的话在题上手动填答案）
+  for (const [k, u] of (job.draft.answerKeyUnmatched || []).entries()) {
+    list.push({ id: `akey:${k}`, rule: 'answerKey', scope: 'job', level: 'yellow',
+      message: `资料的答案表里${u.section ? `「${u.section}」` : ''}第 ${u.no} 题答案是「${u.answer}」，${u.reason}。需要的话在那道题上手动填答案` });
   }
   const resolved = new Set(job.draft.resolved || []);
   const okPages = new Set(pages.filter((p) => p.reviewed).map((p) => p.page_no));
@@ -114,9 +144,30 @@ importJobsRouter.put('/jobs/:id/pages/:no', async (c) => {
   if (job.status !== '上传中') return bad(c, 409, 'not_uploading', `任务已经${job.status}，不能再加页（某一页要换就用「这页重拍」）`);
   const no = Number(c.req.param('no'));
   if (!Number.isInteger(no) || no < 1 || no > IMPORT_LIMITS.maxPages) return bad(c, 400, 'invalid_page', `页序要在 1–${IMPORT_LIMITS.maxPages} 之间`);
-  const img = parseImage((await c.req.json().catch(() => ({}))).image);
-  if (img.error) return bad(c, 400, 'invalid_image', img.error);
+  const body = await c.req.json().catch(() => ({}));
   const old = await db.prepare('SELECT image_key FROM import_pages WHERE job_id = ? AND page_no = ?').bind(job.job_id, no).first();
+  if (body.text !== undefined) {
+    // Word / Excel 读出来的一段：本来就是字，直接"已识别"，不进 KV、不花识别的钱
+    const tp = parseTextPage(body);
+    if (tp.error) return bad(c, 400, 'invalid_text_page', tp.error);
+    if (old?.image_key) await c.env.IMPORT_IMAGES.delete(old.image_key);
+    await db.batch([
+      db.prepare(
+        `INSERT INTO import_pages (job_id, page_no, image_key, status, text) VALUES (?, ?, NULL, '已识别', ?)
+         ON CONFLICT(job_id, page_no) DO UPDATE SET image_key = NULL, status = '已识别', text = excluded.text,
+           text_alt = NULL, issues_json = NULL, printed_page = NULL, attempts = 0, error = NULL, updated_at = datetime('now')`
+      ).bind(job.job_id, no, tp.text),
+      db.prepare(
+        `INSERT INTO import_page_sources (job_id, page_no, kind, filename, part, parts) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(job_id, page_no) DO UPDATE SET kind = excluded.kind, filename = excluded.filename, part = excluded.part, parts = excluded.parts`
+      ).bind(job.job_id, no, tp.source.kind, tp.source.filename, tp.source.part, tp.source.parts),
+      db.prepare(`UPDATE import_jobs SET page_count = (SELECT COUNT(*) FROM import_pages WHERE job_id = ?), updated_at = datetime('now') WHERE job_id = ?`)
+        .bind(job.job_id, job.job_id),
+    ]);
+    return c.json({ ok: true, pageNo: no, status: '已识别' });
+  }
+  const img = parseImage(body.image);
+  if (img.error) return bad(c, 400, 'invalid_image', img.error);
   const key = imageKey(job.job_id, no, Date.now());
   await c.env.IMPORT_IMAGES.put(key, img.image, { expirationTtl: IMPORT_LIMITS.imageTtl });
   if (old?.image_key) await c.env.IMPORT_IMAGES.delete(old.image_key);
@@ -126,6 +177,8 @@ importJobsRouter.put('/jobs/:id/pages/:no', async (c) => {
        ON CONFLICT(job_id, page_no) DO UPDATE SET image_key = excluded.image_key, status = '待识别', text = NULL,
          text_alt = NULL, issues_json = NULL, attempts = 0, error = NULL, updated_at = datetime('now')`
     ).bind(job.job_id, no, key),
+    // 这个位置原来是一段文档文字、现在换成照片：来源跟着去掉
+    db.prepare('DELETE FROM import_page_sources WHERE job_id = ? AND page_no = ?').bind(job.job_id, no),
     db.prepare(`UPDATE import_jobs SET page_count = (SELECT COUNT(*) FROM import_pages WHERE job_id = ?), updated_at = datetime('now') WHERE job_id = ?`)
       .bind(job.job_id, job.job_id),
   ]);
@@ -142,6 +195,7 @@ importJobsRouter.delete('/jobs/:id/pages/:no', async (c) => {
   if (!row) return bad(c, 404, 'page_not_found', `没有第 ${no} 页`);
   if (row.image_key) await c.env.IMPORT_IMAGES.delete(row.image_key);
   await db.batch([
+    db.prepare('DELETE FROM import_page_sources WHERE job_id = ? AND page_no = ?').bind(job.job_id, no),
     db.prepare('DELETE FROM import_pages WHERE job_id = ? AND page_no = ?').bind(job.job_id, no),
     db.prepare(`UPDATE import_jobs SET page_count = (SELECT COUNT(*) FROM import_pages WHERE job_id = ?) WHERE job_id = ?`).bind(job.job_id, job.job_id),
   ]);
@@ -154,8 +208,8 @@ importJobsRouter.post('/jobs/:id/start', async (c) => {
   const job = await loadJob(db, c.req.param('id'));
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   if (job.status !== '上传中') return bad(c, 409, 'not_uploading', `任务已经${job.status}`);
-  const { results: pages } = await db.prepare('SELECT page_no FROM import_pages WHERE job_id = ? ORDER BY page_no').bind(job.job_id).all();
-  if (!pages.length) return bad(c, 422, 'no_pages', '还没传照片');
+  const { results: pages } = await db.prepare('SELECT page_no, status FROM import_pages WHERE job_id = ? ORDER BY page_no').bind(job.job_id).all();
+  if (!pages.length) return bad(c, 422, 'no_pages', '还没传照片或文档');
   // 页序要连着（1、2、3…）：中间缺一页，是上传半路断了，不是"本来就没有"
   const gap = pages.findIndex((p, i) => p.page_no !== i + 1);
   if (gap >= 0) return bad(c, 422, 'page_gap', `第 ${gap + 1} 张照片没传上来，请重新传`);
@@ -165,13 +219,16 @@ importJobsRouter.post('/jobs/:id/start', async (c) => {
     return bad(c, 409, 'over_budget', `本月 AI 花费已到上限（已花 ${budget.spent} 元 / 上限 ${budget.budget} 元），确认继续才会开始识别`, { budget });
   }
   const est = Number.isFinite(Number(body.estimateYuan)) ? Number(body.estimateYuan) : null;
+  // 全是 Word / Excel 的文字（一页都不用识别）：直接进「识别中」，下一次 cron 醒来就拆题
+  // （cron 只拆「识别中」、而且所有页都有结果的任务；留在「待识别」的话，没有页可认领，它永远到不了「识别中」）
+  const next = pages.some((p) => p.status !== '已识别') ? '待识别' : '识别中';
   const r = await db.batch([
-    db.prepare(`UPDATE import_jobs SET status = '待识别', est_cost_yuan = ?, page_count = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '上传中'`)
-      .bind(est, pages.length, job.job_id),
+    db.prepare(`UPDATE import_jobs SET status = ?, est_cost_yuan = ?, page_count = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '上传中'`)
+      .bind(next, est, pages.length, job.job_id),
     auditStmt(db, { actorId: me.id, action: budget.over ? 'import_job.start_over_budget' : 'import_job.start', subjectId: job.subject_id, target: job.job_id, after: { pages: pages.length, estimateYuan: est } }),
   ]);
   if (!r[0].meta.changes) return bad(c, 409, 'not_uploading', '任务的状态刚变过，刷新再看');
-  return c.json({ ok: true, status: '待识别', pages: pages.length });
+  return c.json({ ok: true, status: next, pages: pages.length });
 });
 
 importJobsRouter.get('/jobs/:id', async (c) => {
@@ -180,8 +237,9 @@ importJobsRouter.get('/jobs/:id', async (c) => {
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   const subject = await db.prepare('SELECT code, name FROM subjects WHERE subject_id = ?').bind(job.subject_id).first();
   const { results: pages } = await db.prepare(
-    `SELECT page_no, printed_page, status, text, text_alt, issues_json, reviewed, attempts, cost_yuan, error,
-            image_key IS NOT NULL AS has_image FROM import_pages WHERE job_id = ? ORDER BY page_no`
+    `SELECT p.page_no, p.printed_page, p.status, p.text, p.text_alt, p.issues_json, p.reviewed, p.attempts, p.cost_yuan, p.error,
+            p.image_key IS NOT NULL AS has_image, ${PAGE_SOURCE_COLS}
+       FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
   ).bind(job.job_id).all();
   const types = await subjectTypes(db, job.subject_id);
   const issues = issuesOf(job, pages, types);
@@ -197,6 +255,7 @@ importJobsRouter.get('/jobs/:id', async (c) => {
       pageNo: p.page_no, printedPage: p.printed_page, status: p.status, text: p.text, textAlt: p.text_alt,
       reviewed: Boolean(p.reviewed), attempts: p.attempts, cost: p.cost_yuan, error: p.error, hasImage: Boolean(p.has_image),
       quick: p.issues_json ? JSON.parse(p.issues_json).quick || [] : [],
+      source: sourceOf(p),
     })),
     draft: job.draft ? { sections: job.draft.sections, edited: job.draft.edited || {} } : null,
     types,
@@ -228,6 +287,12 @@ importJobsRouter.patch('/jobs/:id/questions/:qid', async (c) => {
       v = v === null ? null : Number(v);
     }
     if (k === 'questionType' && !types.some((t) => t.code === v)) return bad(c, 400, 'invalid_type', `这门课没有题型 ${v}`);
+    // 资料上的答案、解析：空就是没有（null），不存空字符串——入库时"有没有资料答案"按它判
+    if (k === 'answer' || k === 'explanation') {
+      if (v !== null && typeof v !== 'string') return bad(c, 400, `invalid_${k}`, `${k === 'answer' ? '答案' : '解析'}要是文字或 null`);
+      v = v === null ? null : (v.trim().slice(0, k === 'answer' ? 2000 : 4000) || null);
+      if ((hit.q[k] ?? null) === v) continue;
+    }
     if (JSON.stringify(hit.q[k]) !== JSON.stringify(v)) { hit.q[k] = v; changed.push(k); }
   }
   if (changed.length) {
@@ -282,8 +347,13 @@ importJobsRouter.put('/jobs/:id/pages/:no/retake', async (c) => {
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   if (!['待核对', '失败'].includes(job.status) || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}，现在不能重拍`);
   const no = Number(c.req.param('no'));
-  const page = await db.prepare('SELECT page_no FROM import_pages WHERE job_id = ? AND page_no = ?').bind(job.job_id, no).first();
+  const page = await db.prepare(
+    `SELECT p.page_no, ${PAGE_SOURCE_COLS} FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? AND p.page_no = ?`
+  ).bind(job.job_id, no).first();
   if (!page) return bad(c, 404, 'page_not_found', `没有第 ${no} 页`);
+  if (page.src_kind) {
+    return bad(c, 409, 'not_a_photo', `这一页是「${page.src_filename}」读出来的文字，不是照片，不能重拍。字不对就直接在题上改；整份要重来就放弃这次导入、重新传`);
+  }
   const img = parseImage((await c.req.json().catch(() => ({}))).image);
   if (img.error) return bad(c, 400, 'invalid_image', img.error);
   // 这一页上改过的题会被新识别的结果换掉：回给页面说清楚覆盖了几处
@@ -335,6 +405,8 @@ export function draftToGroupFile(job, types) {
           questionType: q.questionType,
           stem: q.stem || '',
           options: q.options && q.options.length ? q.options : null,
+          // 资料上的解析直接落库；资料上的答案不在这里写（要按题型拆成各空、采分点），入库后存进核答案的旗标，出答案那一步以它为准
+          ...(q.explanation ? { answerExplanation: q.explanation } : {}),
           ...(items.length ? { items } : {}),
         };
       }),
@@ -348,7 +420,9 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
   const job = await loadJob(db, c.req.param('id'));
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   if (job.status !== '待核对' || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}，不能入库`);
-  const { results: pages } = await db.prepare('SELECT * FROM import_pages WHERE job_id = ? ORDER BY page_no').bind(job.job_id).all();
+  const { results: pages } = await db.prepare(
+    `SELECT p.*, ${PAGE_SOURCE_COLS} FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
+  ).bind(job.job_id).all();
   const types = await subjectTypes(db, job.subject_id);
   const pending = issuesOf(job, pages, types).filter((i) => !i.resolved);
   if (pending.length) return bad(c, 409, 'issues_pending', `还有 ${pending.length} 处可疑没处理（改了或点"没问题"才算）`, { pending: pending.slice(0, 20) });
@@ -389,10 +463,11 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
       const edited = (job.draft.edited || {})[q.id];
       extra.push(db.prepare('UPDATE questions SET source_page = ?, edited_fields = ? WHERE question_id = ?')
         .bind(printedOf.get(q.pageNo) ?? null, edited?.length ? JSON.stringify(edited) : null, qidDb));
-      // 书上的手写答案：出完 AI 答案后和它比，不一致的排到核答案队列前面（PRD P3-C3 最后一条、P3-D2）
-      if (q.handwrittenAnswer) {
-        extra.push(db.prepare('INSERT OR REPLACE INTO answer_review_flags (question_id, handwritten) VALUES (?, ?)')
-          .bind(qidDb, q.handwrittenAnswer));
+      // 书上的手写答案：出完 AI 答案后和它比，不一致的排到核答案队列前面（PRD P3-C3 最后一条、P3-D2）。
+      // 资料上印的答案（2026-12）记在 book_answer：出答案时以它为准（routes/admin-import.js），核答案时和最后的答案比
+      if (q.handwrittenAnswer || q.answer) {
+        extra.push(db.prepare('INSERT OR REPLACE INTO answer_review_flags (question_id, handwritten, book_answer) VALUES (?, ?, ?)')
+          .bind(qidDb, q.handwrittenAnswer || null, q.answer || null));
       }
     }
   }
@@ -402,7 +477,8 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
   // 状态最后改：前面任何一批失败，任务还停在「待核对」，可以再点入库（已写进去的那一章要先在校对页删掉，编号会自动往后挪）
   await db.prepare(`UPDATE import_jobs SET status = '已入库', exam_id = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '待核对'`)
     .bind(groupId, job.job_id).run();
-  return c.json({ ok: true, examId: groupId, questions: k, summary: plan.summary });
+  const withAnswer = all.filter((q) => q.answer).length;
+  return c.json({ ok: true, examId: groupId, questions: k, withMaterialAnswer: withAnswer, summary: plan.summary });
 });
 
 importJobsRouter.post('/jobs/:id/abandon', async (c) => {

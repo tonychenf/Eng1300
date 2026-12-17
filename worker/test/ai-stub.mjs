@@ -123,12 +123,18 @@ function reply(promptText) {
     ...flags,
   });
 
+  // 资料上带着答案的（导入时读出来的，2026-12）：像听话的模型一样照资料答——题干里写【不服】就故意选别的
+  const material = promptText.match(/资料上给的答案是：「([^」]*)」/)?.[1] ?? null;
   if (promptText.includes('请给出正确选项')) {
     const m = promptText.match(/^\s*([A-Z])\s*[.、．]/m);
+    if (material && !promptText.includes('【不服】')) return withExpl({ choice: material });
+    if (material) return withExpl({ choice: material === 'A' ? 'B' : 'A' });
     return withExpl({ choice: m ? m[1] : 'A' });
   }
   if (promptText.includes('blanks 的长度必须正好是')) {
     const n = Number(promptText.match(/正好是\s*(\d+)/)?.[1] || 1);
+    const parts = material ? material.split(/[；;]/).map((x) => x.trim()) : null;
+    if (parts && parts.length === n) return withExpl({ blanks: parts });
     return withExpl({ blanks: Array.from({ length: n }, (_, i) => `替身第${i + 1}空`) });
   }
   if (promptText.includes('每条是一句可独立判定命中与否的要点')) {
@@ -171,21 +177,53 @@ const importOcrCalls = [];
 let splitCalls = 0;
 // 照转写稿的格式拆：每个【第 N 张照片】块里，"数字. 题干"起一道题，下面的 A) B) C) D) 是选项。
 // 后一段标 continues: true（转写稿的选择题一组一直往下编号），由 Worker 并回去。
+// Word / Excel 读出来的段（【第 N 段，来自…】，2026-12）同样拆，外加资料上的答案：
+//   "答案：B" / "解析：…" 跟在题后 → 那道题的 answer / explanation；
+//   "参考答案" 那一行之后的 "2. B"、"1-5 BCADB" → 顶层 answerKey（不拆成题）；
+//   Excel 的 "第 N 行　题号：1；题干：…；A：…；答案：B" → 一行一道题。
 function stubSplit(prompt) {
-  const blocks = [...prompt.matchAll(/【第 (\d+) 张照片[^】]*】\n([\s\S]*?)(?=\n\n【第 |$)/g)];
+  const blocks = [...prompt.matchAll(/【第 (\d+) (?:张照片|段)[^】]*】\n([\s\S]*?)(?=\n\n【第 |$)/g)];
   const questions = [];
+  const answerKey = [];
+  let inKey = false;
   for (const [, pageNo, text] of blocks) {
+    inKey = false;   // 答案表只管它所在的那一页 / 段
     for (const ln of text.split('\n')) {
       const hw = ln.match(/^【手写】(\d+)=(\S+)$/);
       if (hw) { const t = questions.find((x) => x.no === Number(hw[1])); if (t) t.handwrittenAnswer = hw[2]; continue; }
+      if (/^【工作表/.test(ln)) continue;
+      if (/^参考答案/.test(ln.trim())) { inKey = true; continue; }
+      if (inKey) {
+        const range = ln.match(/^(\d+)\s*-\s*(\d+)\s+([A-Z]+)$/);
+        if (range) { [...range[3]].forEach((a, i) => answerKey.push({ section: null, no: Number(range[1]) + i, answer: a, explanation: null, pageNo: Number(pageNo) })); continue; }
+        const one = ln.match(/^(\d+)[.．、]\s*(\S+)$/);
+        if (one) { answerKey.push({ section: '单项选择题', no: Number(one[1]), answer: one[2], explanation: null, pageNo: Number(pageNo) }); continue; }
+      }
+      const row = ln.match(/^第 \d+ 行\u3000(.*)$/);
+      if (row) {
+        const f = Object.fromEntries(row[1].split('；').map((kv) => { const i = kv.indexOf('：'); return [kv.slice(0, i), kv.slice(i + 1)]; }));
+        questions.push({ no: Number(f['题号']) || null, questionType: 'single_choice', stem: f['题干'] || '',
+          options: ['A', 'B', 'C', 'D'].filter((k) => f[k]).map((k) => `${k}. ${f[k]}`),
+          answer: f['答案'] || null, explanation: f['解析'] || null, handwrittenAnswer: null, pageNo: Number(pageNo), doubt: null });
+        continue;
+      }
+      const ans = ln.match(/^答案[:：]\s*(\S+)/);
+      if (ans) { const q = questions[questions.length - 1]; if (q) q.answer = ans[1]; continue; }
+      const ex = ln.match(/^解析[:：]\s*(.+)$/);
+      if (ex) { const q = questions[questions.length - 1]; if (q) q.explanation = ex[1]; continue; }
       const m = ln.match(/^(\d+)\.\s+(.*)$/);
-      if (m) { questions.push({ no: Number(m[1]), questionType: 'single_choice', stem: m[2], options: [], handwrittenAnswer: null, pageNo: Number(pageNo), doubt: null }); continue; }
+      if (m) {
+        const pic = m[2].includes('[图]');
+        questions.push({ no: Number(m[1]), questionType: 'single_choice', stem: m[2].replace(/\s*\[图\]/g, ''), options: [], answer: null, explanation: null,
+          handwrittenAnswer: null, pageNo: Number(pageNo), doubt: pic ? '要看图' : null });
+        continue;
+      }
       const q = questions[questions.length - 1];
       if (!q) continue;
       for (const o of ln.matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)) q.options.push(`${o[1]}. ${o[2].trim()}`);
     }
   }
-  return { sections: [{ type: '选择填空', title: '选择题', passage: null, printedCount: null, continues: prompt.includes('上一段最后一部分'), questions }] };
+  return { sections: [{ type: '选择填空', title: '单项选择题', passage: null, printedCount: null, continues: prompt.includes('上一段最后一部分'), questions }], answerKey };
 }
 
 const server = http.createServer((req, res) => {

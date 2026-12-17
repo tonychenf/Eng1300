@@ -135,16 +135,19 @@ export async function runSplit(env, job) {
   const settings = await resolveSettings(env, 'TEXT_PARSING');
   if (!settings) return fail('「文字解析 AI」和「图片解析 AI」都没配，拆不了题。到 AI 配置页配好后点「重新拆题」');
   const { results: pageRows } = await db.prepare(
-    'SELECT page_no, printed_page, text, status FROM import_pages WHERE job_id = ? ORDER BY page_no'
+    `SELECT p.page_no, p.printed_page, p.text, p.status, ps.kind, ps.filename, ps.part, ps.parts
+       FROM import_pages p LEFT JOIN import_page_sources ps ON ps.job_id = p.job_id AND ps.page_no = p.page_no
+      WHERE p.job_id = ? ORDER BY p.page_no`
   ).bind(job.job_id).all();
   const draft = job.draft_json ? JSON.parse(job.draft_json) : null;
   const only = draft?.resplitPages?.length ? new Set(draft.resplitPages.map(Number)) : null;
   const usable = pageRows.filter((p) => p.status === '已识别' && (!only || only.has(p.page_no)))
-    .map((p) => ({ pageNo: p.page_no, printedPage: p.printed_page, text: p.text }));
+    .map((p) => ({ pageNo: p.page_no, printedPage: p.printed_page, text: p.text,
+      source: p.kind ? { kind: p.kind, filename: p.filename, part: p.part, parts: p.parts } : null }));
   if (!usable.length && !only) return fail('一页都没有识别出来，拆不了题。请检查「图片解析 AI」的配置，或重拍后重试');
 
   const types = await subjectTypes(db, job.subject_id);
-  let result = { sections: [], cost: 0 };
+  let result = { sections: [], answerKeyUnmatched: [], cost: 0 };
   if (usable.length) {
     try {
       result = await splitPages(env, {
@@ -158,7 +161,8 @@ export async function runSplit(env, job) {
   let next;
   if (!only) {
     assignIds(result.sections);
-    next = { sections: result.sections, resolved: [], edited: {}, nextId: result.sections.reduce((n, s) => n + s.questions.length, 0) + 1 };
+    next = { sections: result.sections, resolved: [], edited: {}, nextId: result.sections.reduce((n, s) => n + s.questions.length, 0) + 1,
+      answerKeyUnmatched: result.answerKeyUnmatched || [] };
   } else {
     // 重拍：去掉这几页原来的题，新拆出来的题按大题类别 + 标题放回原来那一部分（没有就加在最后）
     next = { ...draft, resplitPages: [] };
@@ -175,6 +179,8 @@ export async function runSplit(env, job) {
     }
     next.sections = next.sections.filter((s) => s.questions.length);
     next.nextId = n;
+    // 重拍的那几页上要是有答案表，对不上的接在原来的后面（编号按位置算，原来那些点过的"没问题"不受影响）
+    next.answerKeyUnmatched = [...(draft.answerKeyUnmatched || []), ...(result.answerKeyUnmatched || [])];
   }
   await db.prepare(
     `UPDATE import_jobs SET status = '待核对', draft_json = ?, error = NULL, cost_yuan = cost_yuan + ?, updated_at = datetime('now')
