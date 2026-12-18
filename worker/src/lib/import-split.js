@@ -12,11 +12,17 @@
 //   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
 //   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
 import { chatJSON, costOf, mapLimit } from './ai.js';
-import { kindName } from '../import/doc-text.js';
+import { kindName, QUESTION_START } from '../import/doc-text.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
 export const SPLIT_CHARS_PER_CALL = 9000;
 export const SPLIT_CONCURRENCY = 3;
+// 一次调用最多让模型写多少（估算的 token）。调用给的上限是 8000，留一倍余量：模型爱缩进、估算有误差。
+// 只按输入字数切不够（2026-12，用户的教育心理学复习资料）：选择题一道题的 JSON 外壳（键名、四个选项的引号）
+// 比题目本身还长，4 段 6000 字的选择题要写出 82 道、估计 6300–7400 token，贴着上限，超了 JSON 被截断、整份拆题失败。
+export const SPLIT_TOKENS_PER_CALL = 4000;
+// 后一次调用给它看前一次最后这么多字，好认出开头是不是接着上一题写的（答案、解析写到下一段去了）
+export const SPLIT_TAIL_CHARS = 600;
 
 function bad(code, message) {
   const err = new Error(message);
@@ -24,23 +30,53 @@ function bad(code, message) {
   return err;
 }
 
-/** 按页分段：每段不超过 4 页、不超过 9000 字（一页太长就单独一段）。 */
+const CJK = /[\u2e80-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g;
+const OPTION_A = /^\s*[AＡ]\s*[.．、)）]/;
+/**
+ * 拆这段文字，模型大概要写多少 token：题面照抄（中文约 1.4 字一个 token、其余约 3.5 个字符一个），
+ * 再加每道题的 JSON 外壳：选择题（有一行以「A.」开头）键名、引号、四个选项的外壳约 45 个；
+ * 像题号开头的行另算 10 个——简答、论述的参考答案里满是「1.」「一、」分点，它们不产生外壳，
+ * 按 45 算的话一页答案估成两倍多，切出一堆调用，页与页之间接着写的答案也跟着变多。
+ */
+export function estimateSplitTokens(text) {
+  const s = String(text || '');
+  const cjk = (s.match(CJK) || []).length;
+  const lines = s.split('\n');
+  const choices = lines.filter((l) => OPTION_A.test(l)).length;
+  const starts = lines.filter((l) => QUESTION_START.test(l)).length;
+  return Math.ceil(cjk / 1.4 + (s.length - cjk) / 3.5 + 35 * choices + 10 * starts);
+}
+
+/** 按页分段：每段不超过 4 页、不超过 9000 字、估计模型要写的不超过 4000 token（一页就超了的单独一段）。 */
 export function chunkPages(pages) {
   const out = [];
   let cur = [];
   let chars = 0;
+  let tokens = 0;
   for (const p of pages) {
     const n = String(p.text || '').length;
-    if (cur.length && (cur.length >= SPLIT_PAGES_PER_CALL || chars + n > SPLIT_CHARS_PER_CALL)) {
+    const t = estimateSplitTokens(p.text);
+    if (cur.length && (cur.length >= SPLIT_PAGES_PER_CALL || chars + n > SPLIT_CHARS_PER_CALL || tokens + t > SPLIT_TOKENS_PER_CALL)) {
       out.push(cur);
       cur = [];
       chars = 0;
+      tokens = 0;
     }
     cur.push(p);
     chars += n;
+    tokens += t;
   }
   if (cur.length) out.push(cur);
   return out;
+}
+
+/** 前一段最后 SPLIT_TAIL_CHARS 字左右，从整行开始（给后一次调用看上下文） */
+export function tailOf(text, max = SPLIT_TAIL_CHARS) {
+  const s = String(text || '').trimEnd();
+  if (s.length <= max) return s;
+  const cut = s.slice(-max);
+  const nl = cut.indexOf('\n');
+  return nl >= 0 && nl < cut.length - 1 ? cut.slice(nl + 1) : cut;
 }
 
 /** 拆题提示里、核对页上一页叫什么：照片是"第 N 张照片"，文档是"第 N 段，来自 Word 文档「x.docx」第 k 段"。 */
@@ -49,7 +85,7 @@ export function pageHeader(p) {
   return `第 ${p.pageNo} 张照片${Number.isInteger(p.printedPage) ? `，书上第 ${p.printedPage} 页` : ''}`;
 }
 
-export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
+export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tail = null }) {
   const typeList = types.map((t) => `${t.code}（${t.name}${t.widget === 'choice' ? '，有 A–D 选项' : ''}）`).join('；');
   const pagesText = chunk.map((p) => `【${pageHeader(p)}】\n${p.text}`).join('\n\n');
   const hasSheet = chunk.some((p) => p.source?.kind === 'xlsx');
@@ -58,6 +94,9 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
     `本学科的题型（questionType 只能从这里选，写编号）：${typeList}。`,
     sectionTypes.length ? `大题类别（type 尽量用这些名字之一）：${sectionTypes.join('、')}。` : '',
     prev ? `上一段最后一部分是「${prev.title || prev.type}」（最后一题题号 ${prev.lastNo ?? '无'}）。如果这一段开头是接着它往下写的，第一部分写 "continues": true。` : '',
+    tail ? `上一段最后几行是（只给你看上下文，不要拆成题，也不要写进结果）：\n<<<\n${tail}\n>>>\n`
+      + '如果这一段开头的文字是在接着写上一段最后那道题（它的题干、选项、答案或解析没写完），这些文字不要拆成题，'
+      + '按它是什么照抄进顶层的 continuation：{"stem":null,"options":null,"answer":"…","explanation":null}（只填接着写的那几项）；不是接着写的，continuation 写 null。' : '',
     '规则：',
     '- 题干、选项照原文抄，不要改字、不要补全、不要翻译；看不清的保留原样。',
     '- 选择题的 options 写成 ["A. …","B. …","C. …","D. …"]；不是选择题 options 写 null。',
@@ -65,6 +104,11 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
     '- 资料里印着这道题的答案就照抄进 answer：题后的「答案：B」「【答案】B」、表格里的答案列、题干括号里已经填好的选项都算'
       + '（题干里把填好的答案去掉、留空括号）；选择题只写字母，填空题几个空的答案按顺序用「；」隔开；没有写 null。',
     '- 资料里有这道题的解析、讲解就照抄进 explanation，没有写 null。答案和解析都不要混进题干。',
+    '- 名词解释写成「1. 术语：解释」「1. 术语」下一行接解释的，术语写进 stem，解释照抄进 answer。',
+    '- 名词解释、简答、论述这类题，题目后面紧跟着、到下一题开始之前的整段文字就是资料给的参考答案（前面没写「答」「答案」也是），'
+      + '整段照抄进 answer、保留换行，不要拆成题，也不要混进题干。',
+    '- 参考答案里常有自己的分点和小标题（「一、」「1.」「（1）」「①」），它们是答案的一部分，不是新的题。'
+      + '判断是不是下一题：题号接着上一题往下数（上一题是 3，下一题就是 4），而且是在提问或提要求（「简述……」「……有哪些？」「请论述……」）。',
     '- 题目旁边有手写的答案（不是印的）写进 handwrittenAnswer，没有写 null；印的答案写 answer，不写这里。',
     '- 资料里集中列出的答案（章末、文末的「参考答案」「答案」部分、答案表）不要拆成题，逐题写进顶层的 answerKey：'
       + 'section 写它对应的大题名称（看不出就写 null），no 写题号，answer 写答案，explanation 写解析（没有写 null），'
@@ -75,10 +119,11 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev }) {
     '- [图] 表示原文这里有一张图，导入不了；题目要看图才能做的，在 doubt 里写「要看图」。',
     '- pageNo 写这道题出自哪一页或哪一段（就是上面【第 N …】的 N）。',
     '- 拿不准的地方写进 doubt，一句话说清楚；没有就 null。',
-    '- 页眉、页脚、说明文字不是题，不要拆成题。',
+    '- 页眉、页脚、说明文字（「复习提示」「注意」之类）不是题，不要拆成题。',
+    '- 输出紧凑的 JSON，不要缩进、不要换行（字段里的换行写 \\n）；值是 null 的键可以不写，pageNo 一定要写。',
     '只输出这个形状：{"sections":[{"type":"…","title":"…","passage":null,"printedCount":null,"continues":false,' +
       '"questions":[{"no":1,"questionType":"…","stem":"…","options":null,"answer":null,"explanation":null,"handwrittenAnswer":null,"pageNo":1,"doubt":null}]}],' +
-      '"answerKey":[]}',
+      `"answerKey":[]${tail ? ',"continuation":null' : ''}}`,
     '',
     pagesText,
   ].filter(Boolean).join('\n');
@@ -134,6 +179,7 @@ export function validateSplit(data, { typeCodes, pageNos }) {
     });
   }
   // 答案表：没给、不是数组都当没有（它是可缺的，题还在）；一条里题号、答案缺一样就不收
+  const continuation = validateContinuation(data.continuation);
   const answerKey = [];
   if (data.answerKey != null && !Array.isArray(data.answerKey)) throw bad('split_bad_shape', `answerKey 不是数组（收到 ${typeof data.answerKey}）`);
   for (const e of data.answerKey || []) {
@@ -144,7 +190,18 @@ export function validateSplit(data, { typeCodes, pageNos }) {
     const pageNo = pageNos.includes(Number(e.pageNo)) ? Number(e.pageNo) : null;
     answerKey.push({ section: textOrNull(e.section), no, answer, explanation: textOrNull(e.explanation), pageNo });
   }
-  return { sections: out, answerKey };
+  return { sections: out, answerKey, continuation };
+}
+
+/** 接着上一段最后那道题写的部分：null，或者 { stem, options, answer, explanation } 里至少一项（其余 null）。形状不对抛错（整段重试）。 */
+function validateContinuation(c) {
+  if (c == null) return null;
+  if (typeof c !== 'object' || Array.isArray(c)) throw bad('split_bad_shape', `continuation 不是对象（收到 ${typeof c}：${String(JSON.stringify(c)).slice(0, 40)}）`);
+  if (c.options != null && (!Array.isArray(c.options) || c.options.some((o) => typeof o !== 'string'))) {
+    throw bad('split_bad_shape', 'continuation 的 options 不是字符串数组');
+  }
+  const out = { stem: textOrNull(c.stem), options: c.options?.length ? c.options : null, answer: textOrNull(c.answer), explanation: textOrNull(c.explanation) };
+  return Object.values(out).some((v) => v != null) ? out : null;
 }
 
 // 大题名称比对：去掉"一、""第二部分"这类序号和空白，一边包含另一边就算同一部分
@@ -207,10 +264,26 @@ export function normalizeAnswers(sections, choiceCodes) {
   }
 }
 
-/** 各段拼起来：标了 continues 的接到上一段最后一部分后面（题和原文都接上）。 */
-export function mergeChunks(chunkSections) {
+/**
+ * 各段拼起来：标了 continues 的接到上一段最后一部分后面（题和原文都接上）；
+ * continuations[k] 是第 k 段开头接着上一段最后那道题写的部分（答案、解析写过了页），接到那道题上。
+ */
+export function mergeChunks(chunkSections, continuations = []) {
   const out = [];
-  for (const secs of chunkSections) {
+  for (const [k, secs] of chunkSections.entries()) {
+    const c = continuations[k];
+    if (c) {
+      const lastQ = out[out.length - 1]?.questions.at(-1);
+      if (lastQ) {
+        for (const f of ['stem', 'answer', 'explanation']) if (c[f]) lastQ[f] = lastQ[f] ? `${lastQ[f]}\n${c[f]}` : c[f];
+        if (c.options) lastQ.options = [...(lastQ.options || []), ...c.options];
+      } else {
+        // 前面一道题都没有：接不上，记在这一段第一道题上让人看，不悄悄丢掉
+        const first = secs.find((s) => s.questions.length)?.questions[0];
+        const text = [c.stem, c.answer, c.explanation, ...(c.options || [])].filter(Boolean).join(' ');
+        if (first) addDoubt(first, `这一段开头有接着上一段写的文字，前面没有题可接：「${text.slice(0, 60)}」`);
+      }
+    }
     for (const [i, s] of secs.entries()) {
       const last = out[out.length - 1];
       if (i === 0 && s.continues && last) {
@@ -247,7 +320,8 @@ export async function splitPages(env, { subjectId, subjectName, types, sectionTy
   const results = await mapLimit(chunks, SPLIT_CONCURRENCY, async (chunk, ci) => {
     const pageNos = chunk.map((p) => p.pageNo);
     const prev = ci === 0 ? prevSection : { title: '', type: `第 ${chunks[ci - 1].at(-1).pageNo} 页的最后一部分`, lastNo: null };
-    const prompt = splitPrompt({ subjectName, types, sectionTypes, chunk, prev });
+    const tail = ci === 0 ? null : tailOf(chunks[ci - 1].at(-1).text);
+    const prompt = splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tail });
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       calls++;
@@ -266,7 +340,7 @@ export async function splitPages(env, { subjectId, subjectName, types, sectionTy
     throw bad(lastErr?.code === 'split_bad_type' || lastErr?.code?.startsWith?.('split_') ? lastErr.code : 'split_failed',
       `第 ${pageNos.join('、')} 页拆题失败：${lastErr?.message || lastErr}`);
   });
-  const sections = mergeChunks(results.map((r) => r.sections));
+  const sections = mergeChunks(results.map((r) => r.sections), results.map((r) => r.continuation));
   const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
   const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey), { docOf: (n) => docOfPage.get(n) ?? null });
   normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
