@@ -181,13 +181,15 @@ export async function chat(env, opts) {
     });
     const err = new Error('ai_error');
     err.code = 'ai_error';
+    err.status = resp.status;
     err.detail = data;
     throw err;
   }
 
   const content = data?.choices?.[0]?.message?.content ?? '';
   await logUsage(env, { ...acct, usage: data.usage, latencyMs, success: true });
-  return { content, usage: data.usage, latencyMs };
+  // finish_reason = 'length'：写到 max_tokens 被截断了（JSON 会缺尾巴）。调用方据此分"太长"和"写坏了"
+  return { content, usage: data.usage, latencyMs, finishReason: data?.choices?.[0]?.finish_reason ?? null };
 }
 
 /** 要求返回 JSON 的调用：解析失败自动重试一次（PRD §10.3） */

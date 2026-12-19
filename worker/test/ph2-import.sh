@@ -194,17 +194,22 @@ check "删掉这个内容组：任务记录留着、不再指向它" \
   "$(code -X DELETE "$BASE/admin/bank/exams/$EXAM" -H "Authorization: Bearer $ADMIN")/$(one "SELECT status || ':' || IFNULL(exam_id, '空') FROM import_jobs WHERE job_id = '$JOB';")" "200/已入库:空"
 
 echo
-echo "== 拆坏了：整份失败、文字留着、可以重拆 =="
+echo "== 拆坏了：自动再试到上限才失败、文字留着、可以重拆 =="
 BADJ=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"拆不了的"}' | jq -r '.id')
 put_page "$BADJ" 1 'STUBPAGE:121:0:bad' >/dev/null
 A -X POST "$BASE/admin/import/jobs/$BADJ/start" -d '{}' >/dev/null
 curl -s -o /dev/null "$STUB/stats?reset=1"
 tick
-check "形状不对：重试一次（共 2 次）后整份失败、说清拆题失败" \
-  "$(stats | jq -r '.splitCalls')/$(one "SELECT status || ':' || (error LIKE '%拆题失败%') FROM import_jobs WHERE job_id = '$BADJ';")" "2/失败:1"
+check "形状不对：这一分钟只试 1 次，任务还在拆题中、这批等下一分钟（原因写着格式不对）" \
+  "$(stats | jq -r '.splitCalls')/$(one "SELECT j.status || ':' || c.status || ':' || (c.error LIKE '%格式不对%第 1 次%') FROM import_jobs j JOIN import_split_chunks c ON c.job_id = j.job_id WHERE j.job_id = '$BADJ';")" "1/拆题中:待拆:1"
+tick; tick
+check "又醒来两次：一共试满 3 次（形状不对不切小）、整份失败、说清哪一批没拆成" \
+  "$(stats | jq -r '.splitCalls')/$(one "SELECT status || ':' || (error LIKE '%1 批没拆成%第 1 页%') FROM import_jobs WHERE job_id = '$BADJ';")" "3/失败:1"
 check "识别出的文字留着" "$(one "SELECT length(text) > 100 FROM import_pages WHERE job_id = '$BADJ';")" "1"
-check "重拆 → 回到识别中，下一次醒来再拆" "$(code -X POST "$BASE/admin/import/jobs/$BADJ/resplit" -H "Authorization: Bearer $ADMIN")/$(one "SELECT status FROM import_jobs WHERE job_id = '$BADJ';")" "200/识别中"
-# 醒来一次只拆最早的一份：它留在识别中的话，后面几段的任务都要排在它后面
+check "重拆 → 直接回到拆题中（不用再识别），没有拆好的批可留、重拆 1 批" \
+  "$(code -X POST "$BASE/admin/import/jobs/$BADJ/resplit" -H "Authorization: Bearer $ADMIN")/$(jq -r '"\(.status)/\(.kept)/\(.retry)"' "$WORK/last.json")/$(one "SELECT status FROM import_jobs WHERE job_id = '$BADJ';")" "200/拆题中/0/1/拆题中"
+check "拆题中不能再点重拆 → 409" "$(code -X POST "$BASE/admin/import/jobs/$BADJ/resplit" -H "Authorization: Bearer $ADMIN")" "409"
+# 醒来一次会拆所有拆题中的任务：留着它的话，后面几段的拆题次数都要算上它
 check "（收尾）这份放弃掉 → 200" "$(code -X POST "$BASE/admin/import/jobs/$BADJ/abandon" -H "Authorization: Bearer $ADMIN")" "200"
 
 echo
@@ -319,6 +324,101 @@ A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/fail/
 check "AI 全失败：带资料答案的 $NXQ 道照样有答案（OFFICIAL、待核），照片那 $NPQ 道记失败" \
   "$(code -X POST "$BASE/admin/bank/exams/$MEX/ai-answers" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.generated)/\(.failures | length)"' "$WORK/last.json")/$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '$MEX' AND answer_source = 'OFFICIAL' AND answer_state = '待核' AND answer IS NOT NULL;")" "200/$NXQ/$NPQ/$NXQ"
 A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/v1" --argjson pi $TIN --argjson po $TOUT '{baseUrl:$u,apiKey:"stub-key",model:"stub-split",priceInPerM:$pi,priceOutPerM:$po}')" >/dev/null
+
+echo
+echo "== 分批拆题：拆好的批留着、只重拆没拆成的；没拆成的下一分钟自动再试；太长的切两半（2026-12）=="
+put_raw() {   # 任务 页序 文字（当成一份 5 段的 Word 里的第几段）
+  code -X PUT "$BASE/admin/import/jobs/$1/pages/$2" -H "Authorization: Bearer $ADMIN" \
+    -d "$(jq -nc --arg t "$3" --argjson k "$2" '{text: $t, source: {kind: "docx", filename: "分批.docx", part: $k, parts: 5}}')"
+}
+qs() {   # 从第几题起、几道、题干补多长（让一页够长、切得动）
+  local i pad=${3:-}
+  for ((i = $1; i < $1 + $2; i++)); do printf '%s\n' "$i. 第${i}题的题干${pad}：下面哪一项说法正确？" "A) 甲  B) 乙  C) 丙  D) 丁"; done
+}
+FLK=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"分批"}' | jq -r '.id')
+for k in 1 2 3 4; do put_raw "$FLK" "$k" "$(qs $(( (k - 1) * 3 + 1 )) 3)" >/dev/null; done
+put_raw "$FLK" 5 "$(qs 13 3)
+STUBSPLITFLAKY" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$FLK/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=429"
+tick
+A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
+check "（前提）5 段分成 2 批：第 1–4 段一批、第 5 段一批" "$(jq -r '[.split.pieces[].label] | join(",")' "$WORK/flk.json")" "第 1–4 段,第 5 段"
+check "醒来一次：第 1 批拆好存下；第 5 段那批限流、这一分钟不连着试；任务还在拆题中" \
+  "$(stats | jq -r '.splitCalls')/$(jq -r '"\(.job.status)/\(.split.done)/\(.split.pieces[1].status)/\(.split.pieces[1].error | test("限流.*第 1 次"))"' "$WORK/flk.json")" "2/拆题中/1/待拆/true"
+tick; tick
+A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
+check "又醒来两次还是限流：这批试满 3 次记失败，拆好的第 1 批还留着（没再调用）" \
+  "$(stats | jq -r '"\(.splitCalls)/\([.splitLog[] | select(.pages[0] == 1)] | length)"')/$(jq -r '"\(.job.status)/\(.split.done)/\(.split.failed)/\(.split.pieces[0].status)"' "$WORK/flk.json")" "4/1/失败/1/1/已拆"
+check "失败原因说清哪一批、为什么、拆好的留着、重拆只拆没拆成的" \
+  "$(jq -r '.job.error | (test("第 5 段") and test("限流") and test("另外 1 批已经拆好") and test("只重拆没拆成"))' "$WORK/flk.json")" "true"
+check "拆好的那批结果在库里（第 1–4 段的 12 道题）" \
+  "$(one "SELECT json_array_length(json_extract(result_json, '\$.sections[0].questions')) FROM import_split_chunks WHERE job_id = '$FLK' AND status = '已拆';")" "12"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+check "重新拆题 → 拆题中，留着 1 批、重拆 1 批" \
+  "$(code -X POST "$BASE/admin/import/jobs/$FLK/resplit" -H "Authorization: Bearer $ADMIN")/$(jq -r '"\(.status)/\(.kept)/\(.retry)"' "$WORK/last.json")" "200/拆题中/1/1"
+tick
+A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
+check "重拆只调了 1 次、只拆第 5 段，而且看得到第 4 段的结尾；进待核对" \
+  "$(stats | jq -r '"\(.splitCalls)/\(.splitLog | map(.pages | join("+")) | join(","))/\(.splitLog[0].sawTail)"')/$(jq -r '.job.status' "$WORK/flk.json")" "1/5/true/待核对"
+check "草稿里第 1–15 题一道不少、不重、按页序" "$(jq -r '[.draft.sections[].questions[].no] | map(tostring) | join(",")' "$WORK/flk.json")" "$(seq -s, 1 15)"
+check "花费：失败的调用也算进任务（限流那几次没有用量，算 0）" "$(one "SELECT cost_yuan > 0 FROM import_jobs WHERE job_id = '$FLK';")" "1"
+A -X POST "$BASE/admin/import/jobs/$FLK/abandon" >/dev/null
+
+# 服务商偶尔出一次错：下一分钟自己再试，成功就进待核对，人不用管
+AUT=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"偶尔出错"}' | jq -r '.id')
+put_raw "$AUT" 1 "$(qs 1 3)
+STUBSPLITFLAKY" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$AUT/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=1"
+tick
+check "服务商报 500：原因带上服务商的话，等下一分钟" \
+  "$(one "SELECT c.status || ':' || (c.error LIKE '%HTTP 500%stub flaky%') FROM import_split_chunks c WHERE c.job_id = '$AUT';")" "待拆:1"
+tick
+check "下一分钟自己再试成功 → 待核对，3 道题" \
+  "$(stats | jq -r '.splitCalls')/$(A "$BASE/admin/import/jobs/$AUT" | jq -r '"\(.job.status)/\([.draft.sections[].questions[]] | length)"')" "2/待核对/3"
+A -X POST "$BASE/admin/import/jobs/$AUT/abandon" >/dev/null
+
+# 一页 16 道题，模型一次最多写 5 道（再多就像真模型那样写到上限、JSON 被截断）：切两半、再切两半，直到写得下
+PAD='，这道题讲教育心理学里的一个概念：学生在已有经验上主动建构新知识，教师应当怎样组织教学活动和评价'
+HLV=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"太长"}' | jq -r '.id')
+put_raw "$HLV" 1 "$(qs 1 16 "$PAD")" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$HLV/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?splitMax=5"
+tick
+check "醒来一次最多领 6 批（免费计划一次醒来的子请求有上限），剩下的下一分钟接着拆" \
+  "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$HLV';")" "6/拆题中"
+tick
+A "$BASE/admin/import/jobs/$HLV" > "$WORK/hlv.json"
+check "醒来两次拆完：16 道被截断 → 8+8 还截断 → 4 截各 4 道（调用里的题数）" \
+  "$(stats | jq -r '[.splitLog[].questions] | sort | map(tostring) | join(",")')/$(jq -r '.job.status' "$WORK/hlv.json")" "4,4,4,4,8,8,16/待核对"
+check "最后是 4 截，都是这一页的一部分、都拆好了（切小时记的原因拆好后清掉）" \
+  "$(jq -r '"\(.split.total)/\([.split.pieces[] | select(.label == "第 1 段的一部分" and .status == "已拆" and .error == null)] | length)"' "$WORK/hlv.json")" "4/4"
+check "第 2–4 截的调用看得到前面那截的结尾（第 1 截没有）" \
+  "$(stats | jq -r '[.splitLog[] | select(.questions <= 5) | .sawTail] | map(select(.)) | length')" "3"
+check "草稿里第 1–16 题一道不少、不重、按顺序" "$(jq -r '[.draft.sections[].questions[].no] | map(tostring) | join(",")' "$WORK/hlv.json")" "$(seq -s, 1 16)"
+check "截断那几次的花费也算进任务（3 次截断 + 4 次成功）" \
+  "$(one "SELECT ROUND(cost_yuan * 1e6) FROM import_jobs WHERE job_id = '$HLV';")" "$(node -e "console.log(Math.round((3 * (2000 * $TIN + 8000 * $TOUT) + 4 * (2000 * $TIN + 1000 * $TOUT))))")"
+A -X POST "$BASE/admin/import/jobs/$HLV/abandon" >/dev/null
+
+# 卡住的：旧版本整份一次拆、中途被杀的任务（拆题中、一批都没有）；这一版醒来中途被杀、卡在拆题中的批
+ORP=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"卡住的"}' | jq -r '.id')
+put_raw "$ORP" 1 "$(qs 1 3)" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$ORP/start" -d '{}' >/dev/null
+exec_sql "UPDATE import_jobs SET status = '拆题中', updated_at = datetime('now', '-20 minutes') WHERE job_id = '$ORP';"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+tick
+check "拆题中、一批都没有、20 分钟没动：重新分批拆完 → 待核对" "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$ORP';")" "1/待核对"
+exec_sql "UPDATE import_jobs SET status = '拆题中', draft_json = NULL WHERE job_id = '$ORP'; UPDATE import_split_chunks SET status = '拆题中', result_json = NULL, updated_at = datetime('now') WHERE job_id = '$ORP';"
+tick
+check "批刚领走（拆题中、刚动过）：别的醒来不抢、不收尾" "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$ORP';")" "1/拆题中"
+exec_sql "UPDATE import_split_chunks SET updated_at = datetime('now', '-20 minutes') WHERE job_id = '$ORP';"
+tick
+check "批卡在拆题中 20 分钟：放回去重拆 → 待核对" "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$ORP';")" "2/待核对"
+A -X POST "$BASE/admin/import/jobs/$ORP/abandon" >/dev/null
 
 echo
 echo "== 小结: $PASS 通过, $FAIL 失败 =="

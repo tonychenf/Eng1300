@@ -7,6 +7,7 @@ import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
 import { makeDocx, makeXlsx, SAMPLE_DOCX_BODY, SAMPLE_XLSX_SHEETS } from './lib/office-fixtures.mjs';
 
 const BASE = process.env.UI_BASE;
+const STUB = process.env.UI_STUB;   // AI 替身：拆题故障模拟（限流几次）从这里设
 let pass = 0, fail = 0;
 const check = (desc, got, want) => {
   if (String(got) === String(want)) { console.log(`  OK   ${desc}`); pass++; }
@@ -284,6 +285,45 @@ try {
       check('PC｜翻译题的资料答案：多行框、看得见、三行都在（换行没被吞掉）',
         `${await shows(longBox)}/${JSON.stringify(await longBox.evaluate((el) => [el.tagName, el.value, el.rows]))}`,
         `true/${JSON.stringify(['TEXTAREA', LONG_ANS.join('\n'), 3])}`);
+
+      // 分批拆题：一批限流试满 3 次没拆成——页面上列出每一批拆好了没有、没拆成的原因；重拆按钮只拆没拆成的那批
+      // （2026-12 用户："把已经拆过的题保留，只重新拆那些拆题失败的"）。任务用接口建：5 段文字、第 5 段带故障标记
+      const api = (path, method = 'GET', body) => page.evaluate(async ([p, m, b]) => {
+        const r = await fetch(`/api${p}`, { method: m, headers: { Authorization: `Bearer ${localStorage.getItem('eng1300_token')}`, 'Content-Type': 'application/json' },
+          body: b ? JSON.stringify(b) : undefined });
+        return r.json();
+      }, [path, method, body]);
+      const qs = (from) => Array.from({ length: 3 }, (_, i) => `${from + i}. 第${from + i}题：下面哪一项说法正确？\nA) 甲  B) 乙  C) 丙  D) 丁`).join('\n');
+      const fj = (await api('/admin/import/jobs', 'POST', { subjectCode: 'pubeng', title: '分批拆题' })).id;
+      for (let k = 1; k <= 5; k++) {
+        await api(`/admin/import/jobs/${fj}/pages/${k}`, 'PUT', { text: qs((k - 1) * 3 + 1) + (k === 5 ? '\nSTUBSPLITFLAKY' : ''),
+          source: { kind: 'docx', filename: '分批.docx', part: k, parts: 5 } });
+      }
+      await api(`/admin/import/jobs/${fj}/start`, 'POST', {});
+      await fetch(`${STUB}/stats?reset=1`);
+      await fetch(`${STUB}/stats?flaky=3&flakyStatus=429`);
+      await page.goto(`${BASE}/admin/import/${fj}`, { waitUntil: 'networkidle' });
+      await tick(page);
+      const sp = page.locator('[data-testid="split-progress"]');
+      const textOf = (loc) => loc.innerText({ timeout: 3000 }).catch(() => '');
+      check('PC｜拆题中：写着分几批、拆好了几批，没拆成的那批说了原因、会自动再试',
+        `${await shows(page.locator('[data-testid="split-done"]', { hasText: '1' }), 15000)}/${/分 2 批.*已拆好 1 批/.test(await textOf(sp))}/${/第 5 段：AI 服务限流.*会自动再试/.test(await textOf(sp))}`,
+        'true/true/true');
+      await tick(page); await tick(page);
+      const pieces = page.locator('[data-testid="split-pieces"] li');
+      check('PC｜试满 3 次：任务失败，逐批列出——第 1–4 段已拆好、第 5 段没拆成（带原因）',
+        `${await shows(page.locator('[data-testid="import-status"]', { hasText: '失败' }), 15000)}/${await shows(pieces.nth(1))}/${(await pieces.evaluateAll((els) => els.map((e) => e.dataset.status))).join(',')}/${/第 5 段.*没拆成.*限流.*第 3 次/.test(await textOf(pieces.nth(1)))}/${/第 1–4 段.*已拆好/.test(await textOf(pieces.nth(0)))}`,
+        'true/true/已拆,失败/true/true');
+      const rs = page.locator('[data-testid="resplit"]');
+      check('PC｜重拆按钮写明只拆没拆成的 1 批、点得动', `${(await textOf(rs)).trim()}/${await rs.isEnabled().catch(() => false)}`, '重新拆题（只拆没拆成的 1 批）/true');
+      await fetch(`${STUB}/stats?reset=1`);
+      await rs.click();
+      check('PC｜点了之后回到拆题中', await shows(page.locator('[data-testid="import-status"]', { hasText: '拆题中' }), 15000), true);
+      await tick(page);
+      const log = await (await fetch(`${STUB}/stats`)).json();
+      check('PC｜只重拆了第 5 段那一批（1 次调用），拆完进逐段核对、15 道题都在',
+        `${log.splitCalls}/${log.splitLog.map((c) => c.pages.join('+')).join(',')}/${await shows(review, 20000)}/${(await api(`/admin/import/jobs/${fj}`)).draft.sections.flatMap((x) => x.questions).length}`,
+        '1/5/true/15');
     }
 
     check(`${label}｜整个过程没有页面报错`, errors.join(' | ') || '无', '无');

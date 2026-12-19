@@ -1,8 +1,14 @@
 // AI 拆题（改进阶段 2 第三期，PRD P3-C2）：把识别出来的整份文字拆成大题和题目。
 //
-// 文字按页序拼起来、几页一段交给文本模型（「文字解析 AI」那一档，没配就回落到「图片解析 AI」），
-// 一段一次调用。模型只能填固定的几个字段；形状校验不过整段重试一次，再不过整份记"拆题失败"、保留文字，
-// 管理员可以点重试——**不拿半份拆题结果去核对**：缺了的那几页在核对页上看起来就像"这几页没有题"。
+// 文字按页序拼起来、几页一批交给文本模型（「文字解析 AI」那一档，没配就回落到「图片解析 AI」），
+// 一批一次调用。**一批拆好就存一批**（import_split_chunks，排队和重试在 import-queue.js）：
+//   以前整份在一次醒来里拆完、全有或全无，一批两次没拆成，整份记失败、拆好的几批一起扔掉，重拆又从头来
+//   （2026-12 用户："把已经拆过的题保留，只重新拆那些拆题失败的"）。
+//   超时、写到上限被截断、回的不是 JSON 的那批切成两半再拆（halvePiece）；服务商临时出错的下一分钟再试；
+//   同一批试了 SPLIT_MAX_ATTEMPTS 次还不行才记失败，拆好的批留着，「重新拆题」只拆没拆成的。
+// **不拿半份拆题结果去核对**：所有批都拆好才合并成草稿——缺了的那几页在核对页上看起来就像"这几页没有题"。
+// 模型写得不规矩但意思明白的（题型写成中文名、页号写错、选项写成对象），按规则纠正、写进 doubt 让人核对，
+// 不再整批作废重来（validateSplit）。
 //
 // 跨段的大题：后一段的第一部分如果是接着前一段最后一部分往下写的（同一篇阅读、同一组选择题），
 // 模型在那一部分上标 continues: true，这里把它并回去。
@@ -11,18 +17,23 @@
 //   题后印着的（「答案：B」、题干括号里已经填好的）写进这道题的 answer，解析写进 explanation；
 //   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
 //   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
-import { chatJSON, costOf, mapLimit } from './ai.js';
+import { chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
 export const SPLIT_CHARS_PER_CALL = 9000;
-export const SPLIT_CONCURRENCY = 3;
 // 一次调用最多让模型写多少（估算的 token）。调用给的上限是 8000，留一倍余量：模型爱缩进、估算有误差。
 // 只按输入字数切不够（2026-12，用户的教育心理学复习资料）：选择题一道题的 JSON 外壳（键名、四个选项的引号）
 // 比题目本身还长，4 段 6000 字的选择题要写出 82 道、估计 6300–7400 token，贴着上限，超了 JSON 被截断、整份拆题失败。
 export const SPLIT_TOKENS_PER_CALL = 4000;
 // 后一次调用给它看前一次最后这么多字，好认出开头是不是接着上一题写的（答案、解析写到下一段去了）
 export const SPLIT_TAIL_CHARS = 600;
+// 一次拆题调用最多等多久。超时的那批切成两半再拆，所以不用把它放得很长
+export const SPLIT_TIMEOUT_MS = 120000;
+// 同一批（切不动了的）最多试几次，到了才记失败
+export const SPLIT_MAX_ATTEMPTS = 3;
+// 一页里的一截至少这么多字才再切：再短切了也快不了多少，还把题拆散
+export const SPLIT_MIN_PIECE_CHARS = 300;
 
 function bad(code, message) {
   const err = new Error(message);
@@ -136,37 +147,123 @@ const textOrNull = (v) => {
   return t && !/^(?:…+|\.{3,}|null|无|没有|none|n\/a)$/i.test(t) ? t : null;
 };
 
+// 题型比对：全半角、空白、括号、大小写、末尾的"题"都不算
+const typeKey = (x) => String(x ?? '').normalize('NFKC').toLowerCase().replace(/[\s()（）]/g, '').replace(/题$/, '');
+
 /**
- * 校验模型回来的形状。题型不认识、页号不在这一段、字段类型不对都算不合格（抛错、整段重试）。
- * @returns { sections, answerKey }
+ * 模型写的题型 → 本学科的题型编号。写的是编号、或者正好是某个题型的名字（"单项选择题"），就是它；
+ * 认不出来（本学科没有"论述题"、没写）的不整批作废：有选项的按选择题放、没有的按整段写答案的题型放，
+ * 写进 doubt——核对时一眼看得到、在题上改题型就行。
+ * @returns { code, doubt? } 或 null（本学科一个题型都没有）
  */
-export function validateSplit(data, { typeCodes, pageNos }) {
+export function resolveQuestionType(raw, hasOptions, types) {
+  if (types.some((t) => t.code === raw)) return { code: raw };
+  const k = typeKey(raw);
+  if (k) {
+    const exact = types.filter((t) => typeKey(t.code) === k || typeKey(t.name) === k);
+    if (exact.length === 1) return { code: exact[0].code };
+    const near = types.filter((t) => { const n = typeKey(t.name); return n && (n.includes(k) || k.includes(n)); });
+    if (near.length === 1) return { code: near[0].code };
+  }
+  const choice = types.find((t) => t.widget === 'choice');
+  const prose = types.find((t) => t.strategy === 'AI_SCORE_POINTS') || types.find((t) => t.widget !== 'choice');
+  const pick = (hasOptions ? choice || prose : prose || choice) || types[0];
+  if (!pick) return null;
+  const name = pick.name || pick.code;
+  return {
+    code: pick.code,
+    doubt: k ? `模型写的题型是「${String(raw).slice(0, 20)}」，本学科没有这个题型，先按「${name}」放，请核对`
+      : `模型没写题型，先按「${name}」放，请核对`,
+  };
+}
+
+const optionFromObject = (o) => {
+  const label = [o.label, o.key, o.letter, o.option].find((v) => typeof v === 'string' && v.trim());
+  const text = [o.text, o.content, o.value].find((v) => typeof v === 'string' || typeof v === 'number');
+  return label && text != null ? `${label.trim()}. ${text}` : null;
+};
+/**
+ * 选项规整成字符串数组："A. …" 的数组原样；{"A":"…"}、[{label,text}]、"A. … B. …" 这几种写法换成数组；
+ * 换不出来的返回 { bad: true }（选项丢了，调用方记 doubt）。
+ */
+export function normalizeOptions(o) {
+  if (o == null) return { options: null };
+  if (Array.isArray(o)) {
+    if (!o.length) return { options: null };
+    if (o.every((x) => typeof x === 'string' || typeof x === 'number')) return { options: o.map(String) };
+    const conv = o.map((x) => (x && typeof x === 'object' ? optionFromObject(x) : null));
+    return conv.every(Boolean) ? { options: conv } : { options: null, bad: true };
+  }
+  if (typeof o === 'object') {
+    const ents = Object.entries(o).filter(([, v]) => typeof v === 'string' || typeof v === 'number');
+    return ents.length ? { options: ents.map(([k, v]) => `${k}. ${v}`) } : { options: null, bad: true };
+  }
+  if (typeof o === 'string') {
+    const parts = o.split(/\s+(?=[A-HＡ-Ｈ]\s*[.．、)）])/).map((x) => x.trim()).filter(Boolean);
+    return parts.length >= 2 ? { options: parts } : { options: null, bad: true };
+  }
+  return { options: null, bad: true };
+}
+
+const squash = (x) => String(x || '').normalize('NFKC').replace(/\s+/g, '');
+
+/**
+ * 校验、规整模型回来的形状。
+ *   整体不对（没有 sections、某部分没有 questions、答案表不是数组）→ 抛错，这一批重试；
+ *   单道题写得不规矩但意思明白的 → 纠正、写进 doubt，不连累整批：
+ *     题型写成名字 / 本学科没有（resolveQuestionType）；页号写错（这批只有一页就是它，
+ *     否则拿题干开头去各页原文里找，找不到才放在前一题那页、记 doubt）；选项写法不对（normalizeOptions）。
+ * @param types     本学科题型 [{ code, name, widget, strategy }]（只给 typeCodes 时按编号认）
+ * @param pageTexts 这批每页的原文 Map(pageNo → text)，页号写错时拿来找题
+ * @returns { sections, answerKey, continuation }
+ */
+export function validateSplit(data, { typeCodes, pageNos, types = null, pageTexts = null }) {
   if (!data || !Array.isArray(data.sections)) {
     throw bad('split_bad_shape', `拆题结果没有 sections 数组（顶层键：${Object.keys(data || {}).join(',') || '空'}）`);
   }
+  const typeList = types || typeCodes.map((code) => ({ code, name: code }));
+  const squashed = pageTexts ? new Map([...pageTexts].map(([no, t]) => [no, squash(t)])) : null;
+  const locate = (stem) => {
+    const k = squash(stem).slice(0, 12);
+    if (!squashed || k.length < 4) return [];
+    return [...squashed].filter(([, t]) => t.includes(k)).map(([no]) => no);
+  };
   const out = [];
+  let prevPage = null;
   for (const [si, s] of data.sections.entries()) {
     if (!s || typeof s !== 'object' || !Array.isArray(s.questions)) throw bad('split_bad_shape', `第 ${si + 1} 部分没有 questions 数组`);
     const qs = [];
     for (const [qi, q] of s.questions.entries()) {
       const where = `第 ${si + 1} 部分第 ${qi + 1} 题`;
       if (!q || typeof q !== 'object') throw bad('split_bad_shape', `${where}不是对象`);
-      if (!typeCodes.includes(q.questionType)) throw bad('split_bad_type', `${where}的题型 ${JSON.stringify(q.questionType)} 不在本学科的题型里`);
-      if (q.options != null && (!Array.isArray(q.options) || q.options.some((o) => typeof o !== 'string'))) {
-        throw bad('split_bad_shape', `${where}的 options 不是字符串数组`);
+      const doubts = [];
+      const opt = normalizeOptions(q.options);
+      if (opt.bad) doubts.push('选项没读出来（模型给的格式不对），请对照原文补上');
+      const type = resolveQuestionType(q.questionType, Boolean(opt.options), typeList);
+      if (!type) throw bad('split_bad_type', `${where}的题型 ${JSON.stringify(q.questionType)} 不在本学科的题型里（本学科没有配题型）`);
+      if (type.doubt) doubts.push(type.doubt);
+      const stem = typeof q.stem === 'string' ? q.stem : '';
+      let pageNo = Number(q.pageNo);
+      if (!pageNos.includes(pageNo)) {
+        const found = pageNos.length === 1 ? pageNos : locate(stem);
+        if (found.length === 1) pageNo = found[0];
+        else {
+          pageNo = prevPage ?? pageNos[0];
+          doubts.push(`模型没写对这道题在哪一页（写的是 ${JSON.stringify(q.pageNo ?? null)}），先放在第 ${pageNo} 页，请核对`);
+        }
       }
-      const pageNo = Number(q.pageNo);
-      if (!pageNos.includes(pageNo)) throw bad('split_bad_page', `${where}的 pageNo=${JSON.stringify(q.pageNo)} 不在这一段（${pageNos.join('、')}）`);
+      prevPage = pageNo;
+      const own = typeof q.doubt === 'string' && q.doubt.trim() ? [q.doubt.trim()] : [];
       qs.push({
         no: Number.isInteger(Number(q.no)) && q.no !== null && q.no !== '' ? Number(q.no) : null,
-        questionType: q.questionType,
-        stem: typeof q.stem === 'string' ? q.stem : '',
-        options: q.options && q.options.length ? q.options : null,
+        questionType: type.code,
+        stem,
+        options: opt.options,
         answer: textOrNull(q.answer),
         explanation: textOrNull(q.explanation),
         handwrittenAnswer: typeof q.handwrittenAnswer === 'string' && q.handwrittenAnswer.trim() ? q.handwrittenAnswer.trim() : null,
         pageNo,
-        doubt: typeof q.doubt === 'string' && q.doubt.trim() ? q.doubt.trim() : null,
+        doubt: [...own, ...doubts].join('；') || null,
       });
     }
     out.push({
@@ -178,7 +275,7 @@ export function validateSplit(data, { typeCodes, pageNos }) {
       questions: qs,
     });
   }
-  // 答案表：没给、不是数组都当没有（它是可缺的，题还在）；一条里题号、答案缺一样就不收
+  // 答案表：没给当没有（它是可缺的，题还在）；不是数组算形状不对（重试）；一条里题号、答案缺一样就不收
   const continuation = validateContinuation(data.continuation);
   const answerKey = [];
   if (data.answerKey != null && !Array.isArray(data.answerKey)) throw bad('split_bad_shape', `answerKey 不是数组（收到 ${typeof data.answerKey}）`);
@@ -193,14 +290,21 @@ export function validateSplit(data, { typeCodes, pageNos }) {
   return { sections: out, answerKey, continuation };
 }
 
-/** 接着上一段最后那道题写的部分：null，或者 { stem, options, answer, explanation } 里至少一项（其余 null）。形状不对抛错（整段重试）。 */
+/**
+ * 接着上一批最后那道题写的部分：null，或者 { stem, options, answer, explanation } 里至少一项（其余 null）。
+ * 直接写成一段字的（小模型常这样）当答案收下、标 loose（并回去时在那道题上记一笔让人看接得对不对）；
+ * 别的形状抛错（这批重试）。
+ */
 function validateContinuation(c) {
   if (c == null) return null;
-  if (typeof c !== 'object' || Array.isArray(c)) throw bad('split_bad_shape', `continuation 不是对象（收到 ${typeof c}：${String(JSON.stringify(c)).slice(0, 40)}）`);
-  if (c.options != null && (!Array.isArray(c.options) || c.options.some((o) => typeof o !== 'string'))) {
-    throw bad('split_bad_shape', 'continuation 的 options 不是字符串数组');
+  if (typeof c === 'string') {
+    const answer = textOrNull(c);
+    return answer ? { stem: null, options: null, answer, explanation: null, loose: true } : null;
   }
-  const out = { stem: textOrNull(c.stem), options: c.options?.length ? c.options : null, answer: textOrNull(c.answer), explanation: textOrNull(c.explanation) };
+  if (typeof c !== 'object' || Array.isArray(c)) throw bad('split_bad_shape', `continuation 不是对象（收到 ${Array.isArray(c) ? '数组' : typeof c}）`);
+  const opt = normalizeOptions(c.options);
+  if (opt.bad) throw bad('split_bad_shape', 'continuation 的 options 写法认不出来');
+  const out = { stem: textOrNull(c.stem), options: opt.options, answer: textOrNull(c.answer), explanation: textOrNull(c.explanation) };
   return Object.values(out).some((v) => v != null) ? out : null;
 }
 
@@ -277,6 +381,7 @@ export function mergeChunks(chunkSections, continuations = []) {
       if (lastQ) {
         for (const f of ['stem', 'answer', 'explanation']) if (c[f]) lastQ[f] = lastQ[f] ? `${lastQ[f]}\n${c[f]}` : c[f];
         if (c.options) lastQ.options = [...(lastQ.options || []), ...c.options];
+        if (c.loose) addDoubt(lastQ, `答案后半截是从下一批开头接过来的（模型没按格式给，接的是「${c.answer.slice(0, 20)}…」），核对一下接得对不对`);
       } else {
         // 前面一道题都没有：接不上，记在这一段第一道题上让人看，不悄悄丢掉
         const first = secs.find((s) => s.questions.length)?.questions[0];
@@ -306,43 +411,134 @@ export function assignIds(sections, start = 1) {
   return n;
 }
 
-/**
- * 拆一份（或几页）文字。
- * @returns { sections, cost, calls }
- */
-export async function splitPages(env, { subjectId, subjectName, types, sectionTypes, pages, settings, prevSection = null }) {
-  const chunks = chunkPages(pages);
-  const typeCodes = types.map((t) => t.code);
-  let cost = 0;
-  let calls = 0;
-  // 段与段之间有先后（后一段要知道前一段最后一部分是什么），但"知道"只是给模型一个提示，
-  // 不等前一段拆完：提示里给的是前一段最后一页的页号，续写由合并那一步按 continues 处理。
-  const results = await mapLimit(chunks, SPLIT_CONCURRENCY, async (chunk, ci) => {
-    const pageNos = chunk.map((p) => p.pageNo);
-    const prev = ci === 0 ? prevSection : { title: '', type: `第 ${chunks[ci - 1].at(-1).pageNo} 页的最后一部分`, lastNo: null };
-    const tail = ci === 0 ? null : tailOf(chunks[ci - 1].at(-1).text);
-    const prompt = splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tail });
-    let lastErr = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      calls++;
-      try {
-        const r = await chatJSON(env, {
-          purpose: 'TEXT_PARSING', feature: 'import_split', subjectId, settings, maxTokens: 8000, timeoutMs: 120000,
-          messages: [{ role: 'user', content: prompt }],
-        });
-        const c1 = costOf(settings, r.usage);
-        if (c1 != null) cost += c1;
-        return validateSplit(r.data, { typeCodes, pageNos });
-      } catch (e) {
-        lastErr = e;
-      }
+// ---- 一批一批地拆（排队、落库在 import-queue.js）----------------------------------------------
+// 一批（piece）= { pages: [页号…], offFrom, offTo }：几整页，或者一页里的一截（第 offFrom 到 offTo 个字，offTo 为 null 是到页尾）。
+
+/** 交给模型的页：切过的那一页只给那一截字。pageMap: Map(页号 → { pageNo, printedPage, text, source }) */
+export function piecePages(piece, pageMap) {
+  return piece.pages.map((no) => {
+    const p = pageMap.get(no);
+    if (!p) throw bad('split_page_missing', `第 ${no} 页的文字找不到了`);
+    if (piece.pages.length === 1 && (piece.offFrom || piece.offTo != null)) {
+      return { ...p, text: String(p.text || '').slice(piece.offFrom || 0, piece.offTo ?? undefined) };
     }
-    throw bad(lastErr?.code === 'split_bad_type' || lastErr?.code?.startsWith?.('split_') ? lastErr.code : 'split_failed',
-      `第 ${pageNos.join('、')} 页拆题失败：${lastErr?.message || lastErr}`);
+    return p;
   });
+}
+
+/**
+ * 这一批前面紧挨着的那段字（给模型看尾巴、认出开头是不是接着上一题写的）：同一页前面那截，或者按页序的上一页。
+ * order 是这一轮要拆的页号（按页序）；第一批前面没有，返回 null。
+ * @returns { text, pageNo, samePage } | null
+ */
+export function textBefore(piece, order, pageMap) {
+  const first = piece.pages[0];
+  if (piece.offFrom > 0) return { text: String(pageMap.get(first)?.text || '').slice(0, piece.offFrom), pageNo: first, samePage: true };
+  const i = order.indexOf(first);
+  if (i <= 0) return null;
+  return { text: String(pageMap.get(order[i - 1])?.text || ''), pageNo: order[i - 1], samePage: false };
+}
+
+/**
+ * 切成两半：几页的按页对半分；一页（或一截）的在中间附近的行首切，题号开头的行优先（不把一道题切成两半），
+ * 两边都至少 SPLIT_MIN_PIECE_CHARS 字。切不动返回 null。
+ * 前一半的 pages[0]、offFrom 和原来一样（库里那一行就地改），后一半是新的一行。
+ */
+export function halvePiece(piece, pageMap) {
+  if (piece.pages.length > 1) {
+    const mid = Math.ceil(piece.pages.length / 2);
+    return [{ pages: piece.pages.slice(0, mid), offFrom: 0, offTo: null }, { pages: piece.pages.slice(mid), offFrom: 0, offTo: null }];
+  }
+  const text = String(pageMap.get(piece.pages[0])?.text || '');
+  const from = piece.offFrom || 0;
+  const to = piece.offTo ?? text.length;
+  if (to - from < 2 * SPLIT_MIN_PIECE_CHARS) return null;
+  const mid = (from + to) / 2;
+  let best = null;
+  for (let i = from + SPLIT_MIN_PIECE_CHARS; i <= to - SPLIT_MIN_PIECE_CHARS; i++) {
+    if (text[i - 1] !== '\n') continue;
+    const eol = text.indexOf('\n', i);
+    const rank = QUESTION_START.test(text.slice(i, eol < 0 || eol > to ? to : eol)) ? 0 : 1;
+    const d = Math.abs(i - mid);
+    if (!best || rank < best.rank || (rank === best.rank && d < best.d)) best = { i, rank, d };
+  }
+  if (!best) return null;
+  return [{ pages: piece.pages, offFrom: from, offTo: best.i }, { pages: piece.pages, offFrom: best.i, offTo: piece.offTo ?? null }];
+}
+
+/** 模型的回复里取 JSON：去掉思考段；不是纯 JSON 的（```json 围栏、前后有话）取第一个 { 到最后一个 } 之间。取不出来返回 null。 */
+export function parseModelJSON(content) {
+  const t = String(content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  for (const cand of [t, t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1)]) {
+    try {
+      const v = JSON.parse(cand);
+      if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length) return v;
+    } catch { /* 下一个 */ }
+  }
+  return null;
+}
+
+/**
+ * 拆一批：一次调用。失败抛错（e.code 见 splitFailure；e.cost 是这次已经花掉的钱）。
+ * @returns { sections, answerKey, continuation, cost }
+ */
+export async function splitPiece(env, { subjectId, subjectName, types, sectionTypes, pages, before = null, settings }) {
+  const prev = before ? { title: '', type: before.samePage ? `第 ${before.pageNo} 页前面那部分` : `第 ${before.pageNo} 页的最后一部分`, lastNo: null } : null;
+  const tail = before ? tailOf(before.text) || null : null;
+  const prompt = splitPrompt({ subjectName, types, sectionTypes, chunk: pages, prev, tail });
+  const r = await chat(env, {
+    purpose: 'TEXT_PARSING', feature: 'import_split', subjectId, settings, json: true, maxTokens: 8000, timeoutMs: SPLIT_TIMEOUT_MS,
+    messages: [{ role: 'user', content: prompt }],
+  });
+  const cost = costOf(settings, r.usage) ?? 0;
+  const data = parseModelJSON(r.content);
+  if (!data) {
+    const e = r.finishReason === 'length'
+      ? bad('ai_truncated', `写到长度上限被截断（写了 ${r.usage?.completion_tokens ?? '?'} token）`)
+      : bad('ai_bad_json', String(r.content || '').trim() ? '回的不是完整的 JSON' : '回的是空的');
+    e.cost = cost;
+    throw e;
+  }
+  try {
+    const pageNos = pages.map((p) => p.pageNo);
+    return { ...validateSplit(data, { typeCodes: types.map((t) => t.code), pageNos, types, pageTexts: new Map(pages.map((p) => [p.pageNo, p.text])) }), cost };
+  } catch (e) {
+    e.cost = cost;
+    throw e;
+  }
+}
+
+/**
+ * 没拆成的原因，给人看（不带资料原文）。shrink：切小了可能就好（太长、太慢、写坏了 JSON）。
+ */
+export function splitFailure(e) {
+  const code = e?.code || 'split_failed';
+  const providerMsg = e?.detail ? String(e.detail?.error?.message || e.detail?.message || '').slice(0, 80) : '';
+  const reasons = {
+    ai_timeout: `模型 ${SPLIT_TIMEOUT_MS / 1000} 秒还没写完`,
+    ai_truncated: `模型${e?.message || '写到长度上限被截断'}`,
+    ai_bad_json: `模型${e?.message || '回的不是完整的 JSON'}`,
+    ai_unavailable: '连不上 AI 服务',
+    ai_not_configured: '「文字解析 AI」和「图片解析 AI」都没配',
+    split_page_missing: e?.message,
+    ai_error: e?.status === 429 ? 'AI 服务限流（一分钟内请求太多）'
+      : `AI 服务报错（HTTP ${e?.status ?? '?'}${providerMsg ? `：${providerMsg}` : ''}）`,
+  };
+  return {
+    code,
+    reason: reasons[code] || `模型回的格式不对：${String(e?.message || e).slice(0, 120)}`,
+    shrink: ['ai_timeout', 'ai_truncated', 'ai_bad_json'].includes(code),
+  };
+}
+
+/**
+ * 各批的结果（按页序）合成整份：跨批的部分并回、接着写的答案接回、答案表对回题上、选择题答案规整成字母。
+ * @returns { sections, answerKeyUnmatched }
+ */
+export function assembleSplit(results, pages, types) {
   const sections = mergeChunks(results.map((r) => r.sections), results.map((r) => r.continuation));
   const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
-  const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey), { docOf: (n) => docOfPage.get(n) ?? null });
+  const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey || []), { docOf: (n) => docOfPage.get(n) ?? null });
   normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
-  return { sections, answerKeyUnmatched, cost, calls };
+  return { sections, answerKeyUnmatched };
 }

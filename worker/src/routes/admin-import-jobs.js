@@ -11,7 +11,7 @@
 //   POST   /jobs/:id/issues/resolve      可疑处点"没问题"
 //   POST   /jobs/:id/pages/:no/ok        这页没问题（这一页的可疑处都算处理了）
 //   PUT    /jobs/:id/pages/:no/retake    重拍：只重新识别、重新拆这一页
-//   POST   /jobs/:id/resplit             拆题失败后重拆
+//   POST   /jobs/:id/resplit             拆题失败后重拆：拆好的批留着，只重拆没拆成的批
 //   POST   /jobs/:id/commit              入库（可疑处全部处理完才行）
 //   POST   /jobs/:id/abandon             放弃（排队的图一并删掉）
 //
@@ -21,7 +21,7 @@ import { budgetStatus } from '../lib/ai-budget.js';
 import { auditStmt } from '../lib/audit.js';
 import { planGroupImport } from '../import/group-import.js';
 import { checkDraft } from '../lib/import-checks.js';
-import { IMPORT_LIMITS, imageKey, subjectTypes } from '../lib/import-queue.js';
+import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel } from '../lib/import-queue.js';
 
 export const importJobsRouter = new Hono();
 
@@ -244,6 +244,21 @@ importJobsRouter.get('/jobs/:id', async (c) => {
   const types = await subjectTypes(db, job.subject_id);
   const issues = issuesOf(job, pages, types);
   const count = (st) => pages.filter((p) => p.status === st).length;
+  // 分批拆题的进度：拆题中、失败时页面上列出每一批（拆好了没有、没拆成的原因）
+  const { results: chunks } = await db.prepare(
+    `SELECT page_from, off_from, off_to, pages_json, status, attempts, error FROM import_split_chunks
+      WHERE job_id = ? ORDER BY page_from, off_from`
+  ).bind(job.job_id).all();
+  const pageMap = new Map(pages.map((p) => [p.page_no, { source: p.src_kind ? { kind: p.src_kind } : null }]));
+  const split = chunks.length ? {
+    total: chunks.length,
+    done: chunks.filter((r) => r.status === '已拆').length,
+    failed: chunks.filter((r) => r.status === '失败').length,
+    pieces: chunks.map((r) => ({
+      label: pieceLabel({ pages: JSON.parse(r.pages_json), offFrom: r.off_from, offTo: r.off_to }, pageMap),
+      status: r.status, attempts: r.attempts, error: r.error,
+    })),
+  } : null;
   return c.json({
     job: {
       id: job.job_id, title: job.title, status: job.status, pageCount: job.page_count, estCostYuan: job.est_cost_yuan,
@@ -251,6 +266,7 @@ importJobsRouter.get('/jobs/:id', async (c) => {
       subjectCode: subject?.code, subjectName: subject?.name,
     },
     progress: { total: pages.length, recognized: count('已识别'), failed: count('失败'), queued: count('待识别') + count('识别中') },
+    split,
     pages: pages.map((p) => ({
       pageNo: p.page_no, printedPage: p.printed_page, status: p.status, text: p.text, textAlt: p.text_alt,
       reviewed: Boolean(p.reviewed), attempts: p.attempts, cost: p.cost_yuan, error: p.error, hasImage: Boolean(p.has_image),
@@ -380,8 +396,22 @@ importJobsRouter.post('/jobs/:id/resplit', async (c) => {
   const job = await loadJob(db, c.req.param('id'));
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   if (job.status !== '失败') return bad(c, 409, 'not_failed', `任务${job.status}，不用重拆`);
-  await db.prepare(`UPDATE import_jobs SET status = '识别中', error = NULL, updated_at = datetime('now') WHERE job_id = ? AND status = '失败'`).bind(job.job_id).run();
-  return c.json({ ok: true, status: '识别中' });
+  const n = await db.prepare(
+    `SELECT COUNT(*) AS total, SUM(status = '已拆') AS done FROM import_split_chunks WHERE job_id = ?`
+  ).bind(job.job_id).first();
+  if (!Number(n?.total || 0)) {
+    // 还没分过批（AI 没配、一页都没识别出来）：回到识别中，下一次醒来重新分批
+    await db.prepare(`UPDATE import_jobs SET status = '识别中', error = NULL, updated_at = datetime('now') WHERE job_id = ? AND status = '失败'`).bind(job.job_id).run();
+    return c.json({ ok: true, status: '识别中', kept: 0, retry: 0 });
+  }
+  // 拆好的批留着，没拆成的（和没来得及拆的）放回待拆、次数从头算
+  const r = await db.batch([
+    db.prepare(`UPDATE import_jobs SET status = '拆题中', error = NULL, updated_at = datetime('now') WHERE job_id = ? AND status = '失败'`).bind(job.job_id),
+    db.prepare(`UPDATE import_split_chunks SET status = '待拆', attempts = 0, updated_at = datetime('now')
+                 WHERE job_id = ? AND status <> '已拆' AND EXISTS (SELECT 1 FROM import_jobs WHERE job_id = ? AND status = '拆题中')`).bind(job.job_id, job.job_id),
+  ]);
+  if (!r[0].meta.changes) return bad(c, 409, 'not_failed', '任务的状态刚变过，刷新再看');
+  return c.json({ ok: true, status: '拆题中', kept: Number(n.done || 0), retry: r[1].meta.changes });
 });
 
 /** 草稿拼成题库文件（data/subjects 下 groups 目录里那种），交给 planGroupImport：编号、校验、考点、整组删除都和题库文件导入一套。 */
