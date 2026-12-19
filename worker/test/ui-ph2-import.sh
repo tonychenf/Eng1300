@@ -48,4 +48,4 @@ curl -s -o /dev/null -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -H "Authoriza
   -d "$(jq -n --arg u "http://127.0.0.1:$STUB_PORT/v1" '{baseUrl:$u,apiKey:"stub-key",model:"stub-split",priceInPerM:3,priceOutPerM:4}')"
 
 echo "== 浏览器检查 =="
-UI_BASE="http://127.0.0.1:$PORT" node test/ui-ph2-import.mjs
+UI_BASE="http://127.0.0.1:$PORT" UI_STUB="http://127.0.0.1:$STUB_PORT" node test/ui-ph2-import.mjs

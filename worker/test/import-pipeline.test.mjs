@@ -2,7 +2,9 @@
 // 每条体检规则一个故意做坏的样本；好样本（转写稿原样拆出来的）一条都不该报——不报假警。
 import { checkDraft, pageQuickIssues, optionLetters, blankNumbers, altDiffs } from '../src/lib/import-checks.js';
 import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, normalizeAnswers, pageHeader, splitPrompt,
-  estimateSplitTokens, SPLIT_TOKENS_PER_CALL, tailOf, SPLIT_TAIL_CHARS, splitPages } from '../src/lib/import-split.js';
+  estimateSplitTokens, SPLIT_TOKENS_PER_CALL, tailOf, SPLIT_TAIL_CHARS, splitPiece, piecePages, textBefore, halvePiece, assembleSplit,
+  parseModelJSON, splitFailure, normalizeOptions, resolveQuestionType, SPLIT_MIN_PIECE_CHARS, SPLIT_TIMEOUT_MS } from '../src/lib/import-split.js';
+import { QUESTION_START } from '../src/import/doc-text.js';
 import { takePrintedPage } from '../src/lib/import-queue.js';
 import { draftToGroupFile } from '../src/routes/admin-import-jobs.js';
 import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
@@ -105,10 +107,38 @@ console.log('== 拆题结果校验、分段、并回 ==');
   const ok = { sections: [{ type: '选择填空', title: 't', questions: [{ no: 1, questionType: 'single_choice', stem: 's', options: ['A. a', 'B. b', 'C. c', 'D. d'], pageNo: 3 }] }] };
   check('合格的收下', validateSplit(ok, { typeCodes: ['single_choice'], pageNos: [3] }).sections[0].questions[0].no, 1);
   const err = (data) => { try { validateSplit(data, { typeCodes: ['single_choice'], pageNos: [3] }); return 'no error'; } catch (e) { return e.code; } };
-  check('没有 sections → split_bad_shape', err({ foo: 1 }), 'split_bad_shape');
-  check('题型不在本学科 → split_bad_type', err({ sections: [{ questions: [{ ...ok.sections[0].questions[0], questionType: 'x' }] }] }), 'split_bad_type');
-  check('页号不在这一段 → split_bad_page', err({ sections: [{ questions: [{ ...ok.sections[0].questions[0], pageNo: 9 }] }] }), 'split_bad_page');
-  check('选项不是字符串数组 → split_bad_shape', err({ sections: [{ questions: [{ ...ok.sections[0].questions[0], options: [1, 2] }] }] }), 'split_bad_shape');
+  check('没有 sections → split_bad_shape（整批重试）', err({ foo: 1 }), 'split_bad_shape');
+  check('某部分没有 questions 数组 → split_bad_shape', err({ sections: [{ type: 't' }] }), 'split_bad_shape');
+  check('本学科一个题型都没有 → split_bad_type', (() => { try { validateSplit(ok, { typeCodes: [], pageNos: [3] }); return 'no error'; } catch (e) { return e.code; } })(), 'split_bad_type');
+  // 一道题写得不规矩：不再整批作废（2026-12：小模型常把题型写成名字、页号写错，一道题拖垮一批、整份失败）
+  const one = (q, opts = {}) => validateSplit({ sections: [{ questions: [{ ...ok.sections[0].questions[0], ...q }] }] },
+    { typeCodes: ['single_choice'], pageNos: [3], ...opts }).sections[0].questions[0];
+  const T3 = [{ code: 'single_choice', name: '单项选择题', widget: 'choice' }, { code: 'term', name: '名词解释', widget: 'text', strategy: 'AI_SCORE_POINTS' },
+    { code: 'short_answer', name: '简答题', widget: 'text', strategy: 'AI_SCORE_POINTS' }];
+  check('题型写成了名字（单项选择题、简答）→ 认成编号、不记疑点',
+    [one({ questionType: '单项选择题' }, { types: T3 }), one({ questionType: '简答', options: null }, { types: T3 })].map((q) => `${q.questionType}/${q.doubt}`),
+    ['single_choice/null', 'short_answer/null']);
+  const odd = [one({ questionType: '论述题', options: null }, { types: T3 }), one({ questionType: 'x' }, { types: T3 }), one({ questionType: null, options: null }, { types: T3 })];
+  check('本学科没有的题型、没写题型：没选项的按整段写答案的放、有选项的按选择题放，记疑点说清模型写的是什么',
+    odd.map((q) => `${q.questionType}/${/论述题|「x」|没写题型/.test(q.doubt || '')}`), ['term/true', 'single_choice/true', 'term/true']);
+  check('这批只有一页、页号写错：就是这一页，不记疑点', [one({ pageNo: 9 }).pageNo, one({ pageNo: 9 }).doubt], [3, null]);
+  const multi = (qs) => validateSplit({ sections: [{ questions: qs }] }, { typeCodes: ['single_choice'], pageNos: [3, 4],
+    pageTexts: new Map([[3, '1. 第一页上的题干甲乙丙丁\nA. a'], [4, '2. 第二页上的题干戊己庚辛\nA. a']]) }).sections[0].questions;
+  const base4 = { questionType: 'single_choice', options: ['A. a'] };
+  const mq = multi([{ ...base4, no: 1, stem: '第一页上的题干甲乙丙丁', pageNo: 3 }, { ...base4, no: 2, stem: '第二页上的 题干戊己庚辛', pageNo: '第2页' },
+    { ...base4, no: 3, stem: '原文里找不到的题干', pageNo: null }]);
+  check('几页的批、页号写错：拿题干去原文里找（空白不算）；找不到放在前一题那页、记疑点',
+    mq.map((q) => `${q.pageNo}/${q.doubt ? /没写对这道题在哪一页/.test(q.doubt) : null}`), ['3/null', '4/null', '4/true']);
+  check('选项：字符串数组原样；对象、[{label,text}]、一行写完的、数字的换成数组；认不出的丢掉并说明',
+    [normalizeOptions(['A. a', 'B. b']).options, normalizeOptions({ A: 'a', B: 'b' }).options, normalizeOptions([{ label: 'A', text: 'a' }, { key: 'B', content: 'b' }]).options,
+      normalizeOptions('A. a B. b C. c').options, normalizeOptions([1, 2]).options, normalizeOptions([{}]).bad, normalizeOptions(true).bad],
+    [['A. a', 'B. b'], ['A. a', 'B. b'], ['A. a', 'B. b'], ['A. a', 'B. b', 'C. c'], ['1', '2'], true, true]);
+  check('选项认不出：这道题照样收下，选项空着、记疑点', [one({ options: [{}] }).options, /选项没读出来/.test(one({ options: [{}] }).doubt)], [null, true]);
+  check('模型自己写的疑点和纠正的疑点都留着', one({ questionType: 'x', doubt: '看不清' }, { types: T3 }).doubt.startsWith('看不清；'), true);
+  check('resolveQuestionType：编号原样；编号大小写写错、名字只差一个"题"字也认（"简答"两个题型名里都有，按名字全等挑出唯一的）',
+    [resolveQuestionType('term', false, T3), resolveQuestionType('Single_Choice', true, T3),
+      resolveQuestionType('简答', false, [...T3, { code: 'long_answer', name: '简答题（论述）', widget: 'text' }])],
+    [{ code: 'term' }, { code: 'single_choice' }, { code: 'short_answer' }]);
   const a = [{ type: 'A', title: '一', passage: 'p1', questions: [{ no: 1 }] }];
   const b = [{ type: 'A', title: '一', passage: 'p2', continues: true, questions: [{ no: 2 }] }, { type: 'B', title: '二', questions: [{ no: 1 }] }];
   const m = mergeChunks([a, b]);
@@ -240,9 +270,13 @@ console.log('== 拆题的输出量、跨段接着写的答案（2026-12，用户
 
   const vq = { no: 1, questionType: 'short_answer', stem: 's', pageNo: 2 };
   const cont = (c) => { try { return validateSplit({ sections: [{ questions: [vq] }], continuation: c }, { typeCodes: ['short_answer'], pageNos: [2] }).continuation; } catch (e) { return e.code; } };
-  check('continuation：null、全空 → 没有；答案 → 收下；不是对象、选项不是字符串数组 → 形状不对（整段重试）',
-    [cont(null), cont({ answer: null, stem: '…' }), cont({ answer: '乙' }), cont('乙'), cont({ options: 'C. c' })],
-    [null, null, { stem: null, options: null, answer: '乙', explanation: null }, 'split_bad_shape', 'split_bad_shape']);
+  check('continuation：null、全空 → 没有；答案 → 收下；直接写成一段字的当答案收下（标 loose）；数组、选项认不出 → 形状不对（整批重试）',
+    [cont(null), cont({ answer: null, stem: '…' }), cont({ answer: '乙' }), cont('乙'), cont(['乙']), cont({ options: 'C' })],
+    [null, null, { stem: null, options: null, answer: '乙', explanation: null }, { stem: null, options: null, answer: '乙', explanation: null, loose: true },
+      'split_bad_shape', 'split_bad_shape']);
+  const ml = mergeChunks([[{ type: '简答', questions: [{ no: 1, stem: 's1', answer: '前半' }] }], [{ type: '简答', continues: true, questions: [] }]],
+    [null, { stem: null, options: null, answer: '后半', explanation: null, loose: true }]);
+  check('不按格式给的接续：照样接上，但在那道题上记一笔让人看接得对不对', [ml[0].questions[0].answer, /接得对不对/.test(ml[0].questions[0].doubt || '')], ['前半\n后半', true]);
 
   const a1 = [{ type: '简答', title: '三', questions: [{ no: 1, stem: 's1', answer: '甲' }, { no: 2, stem: 's2', options: ['A. a', 'B. b'] }] }];
   const b1 = [{ type: '简答', title: '三', continues: true, questions: [{ no: 3, stem: 's3', answer: '丙' }] }];
@@ -257,20 +291,90 @@ console.log('== 拆题的输出量、跨段接着写的答案（2026-12，用户
   check('前面没有题可接：记在这一段第一道题的疑点上，不悄悄丢掉', /前面没有题可接.*无处可接/.test(m3[0].questions[0].doubt || ''), true);
 }
 
-console.log('== splitPages：后一次调用看得到前一段结尾，接着写的答案并回上一题 ==');
+console.log('== 一批一批地拆（2026-12：拆好的批留着、只重拆没拆成的；太长的切两半）==');
 {
-  // 两段各约 3000 字，估计加起来超过一次调用的量，分两次拆；第 1 题的答案写到了第 2 段开头
+  const pg = (no, text, source = null) => ({ pageNo: no, printedPage: null, text, source });
+  const pageMap = new Map([[1, pg(1, 'aaaa\nbbbb')], [2, pg(2, 'cccc\ndddd')], [3, pg(3, 'eeee')]]);
+  check('一批是几整页：原文照给', piecePages({ pages: [1, 2], offFrom: 0, offTo: null }, pageMap).map((p) => p.text), ['aaaa\nbbbb', 'cccc\ndddd']);
+  check('一页里的一截：只给那一截字', piecePages({ pages: [1], offFrom: 5, offTo: null }, pageMap).map((p) => p.text), ['bbbb']);
+  check('页的文字找不到了 → split_page_missing', (() => { try { piecePages({ pages: [9], offFrom: 0, offTo: null }, pageMap); return 'no error'; } catch (e) { return e.code; } })(), 'split_page_missing');
+  const order = [1, 2, 3];
+  check('前面那段字：第一批没有；整页的批是上一页；一截是同一页前面那截',
+    [textBefore({ pages: [1], offFrom: 0 }, order, pageMap), textBefore({ pages: [2, 3], offFrom: 0 }, order, pageMap)?.text,
+      textBefore({ pages: [1], offFrom: 5 }, order, pageMap)], [null, 'aaaa\nbbbb', { text: 'aaaa\n', pageNo: 1, samePage: true }]);
+
+  check('几页的批：按页对半分', halvePiece({ pages: [1, 2, 3], offFrom: 0, offTo: null }, pageMap),
+    [{ pages: [1, 2], offFrom: 0, offTo: null }, { pages: [3], offFrom: 0, offTo: null }]);
+  // 一页 16 道题、每道一样长：在题号开头、离中间最近的那一行切，两边各 8 道
+  const qText = Array.from({ length: 16 }, (_, i) => `${i + 1}. 这是第${i + 1}题的题干，讲一个教育心理学的概念：学生在已有经验的基础上主动建构对新知识的理解，教师应当怎样组织教学？请选出最合适的一项。\nA. 甲  B. 乙  C. 丙  D. 丁`).join('\n');
+  const one = new Map([[5, pg(5, qText)]]);
+  check('前提：16 道题的一页够切两次（半页也不少于两截的下限）', qText.length / 2 >= 2 * SPLIT_MIN_PIECE_CHARS, true);
+  const h = halvePiece({ pages: [5], offFrom: 0, offTo: null }, one);
+  const firstLine = (p) => qText.slice(p.offFrom, p.offTo ?? undefined).split('\n')[0];
+  check('一页的批：在题号开头的行切、两边题数一样、两截首尾相接盖满整页',
+    [QUESTION_START.test(firstLine(h[1])), qText.slice(h[0].offFrom, h[0].offTo).split('\n').filter((l) => /^\d+\. /.test(l)).length,
+      qText.slice(h[1].offFrom).split('\n').filter((l) => /^\d+\. /.test(l)).length, h[0].offTo === h[1].offFrom, h[0].offFrom, h[1].offTo],
+    [true, 8, 8, true, 0, null]);
+  const hh = halvePiece(h[1], one);
+  check('切过的一截还能再切，切出来的都在那一截里', [hh[0].offFrom === h[1].offFrom, hh[0].offTo === hh[1].offFrom, hh[1].offTo, firstLine(hh[1]).startsWith('13.')], [true, true, null, true]);
+  // 第 1 题的参考答案很长：离中间最近的是答案里的一行，但切在第 2 题开头（不把一道题切成两半）
+  const longAns = ['1. 简述建构主义学习观。', ...Array.from({ length: 24 }, (_, i) => `答案第${i + 1}行：学习是学习者主动建构意义的过程，不是被动接受。`),
+    '2. 简述有意义学习的条件。', ...Array.from({ length: 16 }, (_, i) => `答案第${i + 1}行：材料有逻辑意义，学习者有相应的知识基础。`)].join('\n');
+  const la = new Map([[6, pg(6, longAns)]]);
+  const nearest = (() => { const mid = longAns.length / 2; let b = null; for (let i = 1; i < longAns.length; i++) if (longAns[i - 1] === '\n' && (!b || Math.abs(i - mid) < Math.abs(b - mid))) b = i; return longAns.slice(b).split('\n')[0]; })();
+  const lh = halvePiece({ pages: [6], offFrom: 0, offTo: null }, la);
+  check('前提：离中间最近的那一行是答案、不是题号', QUESTION_START.test(nearest), false);
+  check('有题号开头的行就切在那里（第 2 题开头），不切在答案中间', longAns.slice(lh[1].offFrom).split('\n')[0], '2. 简述有意义学习的条件。');
+  check(`太短（不到 ${2 * SPLIT_MIN_PIECE_CHARS} 字）切不动 → null`, halvePiece({ pages: [1], offFrom: 0, offTo: null }, pageMap), null);
+  const noBreak = new Map([[7, pg(7, 'x'.repeat(2000))]]);
+  check('一整段没有换行：切不动 → null', halvePiece({ pages: [7], offFrom: 0, offTo: null }, noBreak), null);
+
+  check('取 JSON：原样、带 ```json 围栏、带思考段（里面也有花括号）、前后有废话；空的、半截的取不出',
+    [parseModelJSON('{"a":1}'), parseModelJSON('```json\n{"a":1}\n```'), parseModelJSON('<think>先写个草稿 {"a":0}</think>{"a":1}'), parseModelJSON('好的：{"a":1} 以上'),
+      parseModelJSON(''), parseModelJSON('{"sections":[{"type":"x"'), parseModelJSON('{}')], [{ a: 1 }, { a: 1 }, { a: 1 }, { a: 1 }, null, null, null]);
+
+  const sf = (e) => splitFailure(e);
+  check('原因：超时、截断、写坏了 JSON 要切小；服务商报错、连不上不切（原样再试）',
+    ['ai_timeout', 'ai_truncated', 'ai_bad_json', 'ai_error', 'ai_unavailable', 'split_bad_shape'].map((code) => sf({ code }).shrink), [true, true, true, false, false, false]);
+  check('原因写给人看：超时说几秒、限流说限流、服务商的话带上、格式不对说哪里不对',
+    [sf({ code: 'ai_timeout' }).reason, sf({ code: 'ai_error', status: 429 }).reason, sf({ code: 'ai_error', status: 400, detail: { code: 30001, message: 'Sorry, your account balance is insufficient' } }).reason,
+      sf({ code: 'split_bad_shape', message: '第 1 部分没有 questions 数组' }).reason],
+    [`模型 ${SPLIT_TIMEOUT_MS / 1000} 秒还没写完`, 'AI 服务限流（一分钟内请求太多）', 'AI 服务报错（HTTP 400：Sorry, your account balance is insufficient）', '模型回的格式不对：第 1 部分没有 questions 数组']);
+
+  // splitPiece：真的发一次请求（假的 fetch），看截断、写坏、正常三种
+  const realFetch = globalThis.fetch;
+  const reply = (content, finish = 'stop') => async () => ({ ok: true, status: 200,
+    json: async () => ({ choices: [{ message: { content }, finish_reason: finish }], usage: { prompt_tokens: 1000, completion_tokens: 8000 } }) });
+  const fakeDb = { prepare: () => ({ bind: () => ({}) }), batch: async () => [] };
+  const settings = { base_url: 'http://fake', model: 'm', apiKey: 'k', price_in_per_m: 1, price_out_per_m: 2 };
+  const args = { subjectId: 's', subjectName: 'S', types: [{ code: 'single_choice', name: '单项选择题', widget: 'choice' }], sectionTypes: [],
+    pages: [pg(5, '1. 题\nA. a')], settings };
+  const code = async (fetchImpl) => { globalThis.fetch = fetchImpl; try { await splitPiece({ DB: fakeDb }, args); return 'no error'; } catch (e) { return `${e.code}/${e.cost}`; } finally { globalThis.fetch = realFetch; } };
+  check('写到上限（finish_reason=length）→ ai_truncated，带上这次花的钱', await code(reply('{"sections":[{"type":"x","questions":[', 'length')), `ai_truncated/${(1000 * 1 + 8000 * 2) / 1e6}`);
+  check('没到上限也取不出 JSON → ai_bad_json', (await code(reply('这不是 JSON'))).split('/')[0], 'ai_bad_json');
+  globalThis.fetch = reply(JSON.stringify({ sections: [{ type: '选择', questions: [{ no: 1, questionType: '单项选择题', stem: '题', options: ['A. a'], pageNo: 1 }] }] }));
+  try {
+    const r = await splitPiece({ DB: fakeDb }, args);
+    check('正常：题型名字认成编号、页号纠正成这一页、带上花费', [r.sections[0].questions[0].questionType, r.sections[0].questions[0].pageNo, r.cost > 0], ['single_choice', 5, true]);
+  } finally { globalThis.fetch = realFetch; }
+}
+
+console.log('== 后一批看得到前一批结尾，接着写的答案并回上一题 ==');
+{
+  // 两段各约 3000 字，估计加起来超过一次调用的量，分两批拆；第 1 题的答案写到了第 2 段开头
   const pad = (tag, n) => Array.from({ length: n }, (_, i) => `${tag}第${i + 1}点：这是一段参考答案，讲清楚理论的观点、评价和教学启示，不是新的题目。`).join('\n');
   const part1 = pad('甲', 90);
   const part2 = pad('乙', 30);
   const pages = [
     { pageNo: 1, text: `三、简答题\n1. 简述甲理论的主要观点。\n${part1}` },
     { pageNo: 2, text: `${part2}\n2. 简述乙理论的主要观点。\n乙理论的答案。\n${pad('丙', 35)}` },
-  ];
+  ].map((p) => ({ ...p, printedPage: null, source: { kind: 'docx', filename: 'a.docx', part: p.pageNo, parts: 2 } }));
   check('前提：两段的估计加起来超过一次调用的量', estimateSplitTokens(pages[0].text) + estimateSplitTokens(pages[1].text) > SPLIT_TOKENS_PER_CALL, true);
+  const chunks = chunkPages(pages);
+  check('前提：分成两批', chunks.map((c) => c.map((p) => p.pageNo).join('+')), ['1', '2']);
   const calls = [];
   const realFetch = globalThis.fetch;
-  // 假模型：按提示里有哪几段回话。第 2 次调用只有在提示里看得见第 1 段的结尾，才知道开头那些分点是第 1 题答案的后半
+  // 假模型：按提示里有哪几段回话。第 2 批只有在提示里看得见第 1 段的结尾，才知道开头那些分点是第 1 题答案的后半
   globalThis.fetch = async (url, init) => {
     const prompt = JSON.parse(init.body).messages[0].content;
     const nos = [...prompt.matchAll(/【第 (\d+) 段/g)].map((m) => Number(m[1]));
@@ -282,14 +386,23 @@ console.log('== splitPages：后一次调用看得到前一段结尾，接着写
           ...(sees ? [] : [{ no: 1, questionType: 'short_answer', stem: part2.split('\n')[0], pageNo: 2 }]),
           { no: 2, questionType: 'short_answer', stem: '简述乙理论的主要观点。', answer: `乙理论的答案。\n${pad('丙', 35)}`, pageNo: 2 }] }],
         answerKey: [], continuation: sees ? { answer: part2 } : null };
-    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify(data) } }], usage: { prompt_tokens: 10, completion_tokens: 10 } }) };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify(data) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } }) };
   };
   const fakeDb = { prepare: () => ({ bind: () => ({}) }), batch: async () => [] };
+  const types = [{ code: 'short_answer', name: '简答', widget: 'text' }];
+  const pageMap = new Map(pages.map((p) => [p.pageNo, p]));
+  const order = pages.map((p) => p.pageNo);
   try {
-    const r = await splitPages({ DB: fakeDb }, { subjectId: 's', subjectName: 'S', types: [{ code: 'short_answer', name: '简答', widget: 'text' }], sectionTypes: [],
-      pages: pages.map((p) => ({ ...p, source: { kind: 'docx', filename: 'a.docx', part: p.pageNo, parts: 2 } })), settings: { base_url: 'http://fake', model: 'm', apiKey: 'k' } });
-    const qs = r.sections.flatMap((s) => s.questions);
-    check('分两次调用（各一段）', calls.slice().sort().join(' | '), '1 | 2');
+    // 后一批先拆完也一样（各批独立存、按页序合并）
+    const results = [];
+    for (const ci of [1, 0]) {
+      const piece = { pages: chunks[ci].map((p) => p.pageNo), offFrom: 0, offTo: null };
+      results[ci] = await splitPiece({ DB: fakeDb }, { subjectId: 's', subjectName: 'S', types, sectionTypes: [], pages: piecePages(piece, pageMap),
+        before: textBefore(piece, order, pageMap), settings: { base_url: 'http://fake', model: 'm', apiKey: 'k' } });
+    }
+    const { sections } = assembleSplit(results, pages, types);
+    const qs = sections.flatMap((s) => s.questions);
+    check('两批各一次调用', calls.slice().sort().join(' | '), '1 | 2');
     check('拆完 2 道题，第 1 题的答案前后两半都在，第 2 题照旧', [qs.map((q) => q.no).join(','), qs[0]?.answer === `${part1}\n${part2}`, Boolean(qs[1]?.answer?.startsWith('乙理论的答案'))], ['1,2', true, true]);
   } finally {
     globalThis.fetch = realFetch;

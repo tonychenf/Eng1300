@@ -175,6 +175,14 @@ let thinkingRejects = 0;
 // AI 拆题导入：每次识别调用按顺序记下标记（#alt 是第二遍），拆题调用次数
 const importOcrCalls = [];
 let splitCalls = 0;
+// 拆题的故障模拟（2026-12，逐批拆题）：
+//   splitMax=N   一次调用里的题（"数字. " 开头的行）超过 N 道就照真模型写到上限那样：回半截 JSON、finish_reason=length
+//   flaky=K      接下来 K 次提示里带 STUBSPLITFLAKY 的拆题调用回 HTTP flakyStatus（默认 500；429 是限流）
+// splitLog 记每次拆题调用拆的是哪几页、几道题、看没看到上一批的尾巴
+let splitMax = 0;
+let flakyLeft = 0;
+let flakyStatus = 500;
+const splitLog = [];
 // 照转写稿的格式拆：每个【第 N 张照片】块里，"数字. 题干"起一道题，下面的 A) B) C) D) 是选项。
 // 后一段标 continues: true（转写稿的选择题一组一直往下编号），由 Worker 并回去。
 // Word / Excel 读出来的段（【第 N 段，来自…】，2026-12）同样拆，外加资料上的答案：
@@ -241,9 +249,15 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/stats')) {
-    if (req.url.includes('reset=1')) { pointsMaxInflight = 0; pointsCalls = 0; thinkingRejects = 0; importOcrCalls.length = 0; splitCalls = 0; }
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (q.get('reset') === '1') {
+      pointsMaxInflight = 0; pointsCalls = 0; thinkingRejects = 0; importOcrCalls.length = 0; splitCalls = 0;
+      splitMax = 0; flakyLeft = 0; flakyStatus = 500; splitLog.length = 0;
+    }
+    if (q.has('splitMax')) splitMax = Number(q.get('splitMax'));
+    if (q.has('flaky')) { flakyLeft = Number(q.get('flaky')); flakyStatus = Number(q.get('flakyStatus') || 500); }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ pointsCalls, pointsMaxInflight, pointsInflight, thinkingRejects, importOcrCalls, splitCalls }));
+    res.end(JSON.stringify({ pointsCalls, pointsMaxInflight, pointsInflight, thinkingRejects, importOcrCalls, splitCalls, splitLog, flakyLeft }));
     return;
   }
   if (req.url.startsWith('/v1/models')) {
@@ -367,9 +381,20 @@ const server = http.createServer((req, res) => {
 
     if (promptText.includes('拆成大题和题目')) {
       splitCalls++;
-      const content = promptText.includes('STUBSPLITBAD') ? JSON.stringify({ foo: 1 }) : JSON.stringify(stubSplit(promptText));
+      const blocks = [...promptText.matchAll(/【第 (\d+) (?:张照片|段)[^】]*】\n([\s\S]*?)(?=\n\n【第 |$)/g)];
+      const nQ = blocks.reduce((n, b) => n + b[2].split('\n').filter((l) => /^(?:【[a-z_]+】)?\d+\.\s/.test(l)).length, 0);
+      splitLog.push({ pages: blocks.map((b) => Number(b[1])), questions: nQ, sawTail: promptText.includes('上一段最后几行是') });
+      if (flakyLeft > 0 && promptText.includes('STUBSPLITFLAKY')) {
+        flakyLeft--;
+        res.writeHead(flakyStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: flakyStatus, message: flakyStatus === 429 ? 'TPM limit reached' : 'stub flaky', data: null }));
+        return;
+      }
+      let content = promptText.includes('STUBSPLITBAD') ? JSON.stringify({ foo: 1 }) : JSON.stringify(stubSplit(promptText));
+      let finish = 'stop';
+      if (splitMax && nQ > splitMax) { content = content.slice(0, Math.floor(content.length / 2)); finish = 'length'; }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 2000, completion_tokens: 1000 } }));
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content }, finish_reason: finish }], usage: { prompt_tokens: 2000, completion_tokens: finish === 'length' ? 8000 : 1000 } }));
       return;
     }
     if (promptText.includes(POINTS_MARK) && !req.url.startsWith('/bad/')) {

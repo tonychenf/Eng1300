@@ -344,11 +344,14 @@ export function ImportJob() {
           已识别 {progress.recognized} / 共 {progress.total} 页{progress.failed ? ` · 失败 ${progress.failed} 页` : ''}
           {BUSY.includes(job.status) ? (job.status === '拆题中' ? ' · 正在拆题…' : ` · 预计还要 ${Math.max(1, Math.ceil(left / 4))} 分钟左右`) : ''}
         </p>
+        {data.split && ['拆题中', '失败'].includes(job.status) ? <SplitProgress split={data.split} failed={job.status === '失败'} /> : null}
         {BUSY.includes(job.status) ? <p className="tiny muted" style={{ margin: '4px 0 0' }}>后台排队识别，关了页面也会继续；识别完照片立刻删掉。</p> : null}
         {job.status === '失败' ? (
           <>
             <p className="small" style={{ color: 'var(--danger)' }}>{job.error}</p>
-            <button className="btn sm" disabled={Boolean(busy)} onClick={() => act('重新拆题', () => post(`/admin/import/jobs/${jobId}/resplit`))}>重新拆题</button>
+            <button className="btn sm" data-testid="resplit" disabled={Boolean(busy)} onClick={() => act('重新拆题', () => post(`/admin/import/jobs/${jobId}/resplit`))}>
+              {data.split?.failed && data.split.done ? `重新拆题（只拆没拆成的 ${data.split.total - data.split.done} 批）` : '重新拆题'}
+            </button>
           </>
         ) : null}
         {job.status === '已入库' || committed ? (
@@ -366,6 +369,35 @@ export function ImportJob() {
           busy={busy} act={act} setMsg={setMsg} onCommitted={setCommitted} />
       ) : null}
     </>
+  );
+}
+
+// 分批拆题的进度：一批拆好就存下（关了页面、失败了都留着），没拆成的下一分钟自动再试、太长的切两半
+const PIECE_BADGE = { 已拆: 'ok', 失败: 'danger', 拆题中: 'info', 待拆: 'gray' };
+function SplitProgress({ split, failed }) {
+  const retrying = split.pieces.filter((p) => p.status === '待拆' && p.error);
+  return (
+    <div data-testid="split-progress" style={{ marginTop: 8 }}>
+      <p className="small" style={{ margin: 0 }}>
+        分 {split.total} 批交给 AI 拆，已拆好 <b data-testid="split-done">{split.done}</b> 批{split.failed ? `，${split.failed} 批没拆成` : ''}。
+        {failed ? '' : '拆好的每一批都存下了，关了页面也不会丢。'}
+      </p>
+      {!failed && retrying.length ? (
+        <p className="tiny muted" style={{ margin: '4px 0 0' }}>
+          {retrying.map((p) => `${p.label}：${p.error}`).join('；')}——会自动再试。
+        </p>
+      ) : null}
+      {failed ? (
+        <ul className="small" data-testid="split-pieces" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+          {split.pieces.map((p, i) => (
+            <li key={i} data-status={p.status}>
+              {p.label} <span className={`badge ${PIECE_BADGE[p.status] || ''}`}>{p.status === '已拆' ? '已拆好' : p.status === '失败' ? '没拆成' : p.status}</span>
+              {p.status !== '已拆' && p.error ? <span className="muted">　{p.error}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }
 
