@@ -99,6 +99,9 @@ check "识别出的文字里标着第 4 题的改动、第 3 题的批注" \
   "$(one "SELECT (instr(text, '【手写：B→A（红笔改）】') > 0) || '/' || (instr(text, '【批注：') > 0) || '/' || (instr(text, '【手写：B】') > 0) FROM import_pages WHERE job_id = '$JOB' AND page_no = 1;")" "1/1/1"
 check "第 4 题按改后的 A 记，原来写的 B 另记着（核对页给人看）；没改过的第 2 题不记" \
   "$(jq -r '[.draft.sections[].questions[] | select(.no == 2 or .no == 4) | "\(.no):\(.handwrittenAnswer)/\(.handwrittenFrom)"] | join(",")' "$WORK/job.json")" "2:B/null,4:A/B"
+# 用户 2026-12-19："红笔改正的答案直接采用吧"：红笔改的第 4 题，资料答案就是 A；黑笔写的第 2 题不采用
+check "红笔改的第 4 题当了资料答案 A，黑笔的第 2 题资料答案还空着" \
+  "$(jq -r '[.draft.sections[].questions[] | select(.no == 2 or .no == 4) | "\(.no):\(.answer)/\(.handwrittenRed)/\(.answerFromRed // false)"] | join(",")' "$WORK/job.json")" "2:null/false/false,4:A/true/true"
 check "手写、批注的标记没进题干和选项（替身照抄进去了，拆题合并时去掉）" \
   "$(jq -r '[.draft.sections[].questions[] | select(((.stem + ((.options // []) | join(" "))) | contains("【")))] | length' "$WORK/job.json")" "0"
 check "第 3 题的选项 A 还是原文" "$(jq -r '[.draft.sections[].questions[] | select(.no == 3) | .options[0]] | first' "$WORK/job.json")" \
@@ -114,6 +117,8 @@ A -X POST "$BASE/admin/import/jobs/$JOB/issues/resolve" -d "{\"ids\":$IDS}" >/de
 check "入库 → 200" "$(code -X POST "$BASE/admin/import/jobs/$JOB/commit" -H "Authorization: Bearer $ADMIN" -d '{}')" "200"
 EXAM=$(jq -r '.examId' "$WORK/last.json")
 qid_of() { one "SELECT question_id FROM questions WHERE exam_id = '$EXAM' AND ord = $1;"; }
+check "入库后红笔的 A 记成资料答案（出答案以它为准），黑笔的第 2 题没有" \
+  "$(one "SELECT group_concat(q.ord || '=' || f.book_answer, ',') FROM answer_review_flags f JOIN questions q ON q.question_id = f.question_id WHERE q.exam_id = '$EXAM' AND f.book_answer IS NOT NULL;")" "4=A"
 check "手写答案进了疑点表（只有第 2、4 题）" \
   "$(one "SELECT group_concat(q.ord || '=' || f.handwritten, ',') FROM (SELECT * FROM answer_review_flags ORDER BY question_id) f JOIN questions q ON q.question_id = f.question_id WHERE q.exam_id = '$EXAM' AND f.handwritten IS NOT NULL;")" "2=B,4=A"
 

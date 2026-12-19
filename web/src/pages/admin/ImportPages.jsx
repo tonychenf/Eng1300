@@ -582,9 +582,13 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
             placeholder="资料上的参考答案（没有就空着，交给 AI）" onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
         </div>
       )}
+      {/* 书上手写的答案：红笔写的当资料答案用（用户 2026-12-19："红笔改正的答案直接采用吧"），黑笔的只拿来比 */}
       {q.handwrittenAnswer ? (
         <div className="tiny muted" data-testid="review-handwritten">
-          书上手写的：{q.handwrittenAnswer}{q.handwrittenFrom ? `（原来写的 ${q.handwrittenFrom}，后来改成 ${q.handwrittenAnswer}）` : ''}（只拿来比对，不采用）
+          {q.handwrittenRed ? '书上红笔写的' : '书上手写的'}：{q.handwrittenAnswer}
+          {q.handwrittenFrom ? `（原来写的 ${q.handwrittenFrom}，后来改成 ${q.handwrittenAnswer}）` : ''}
+          {!q.handwrittenRed ? '（只拿来比对，不采用）'
+            : q.answer === q.handwrittenAnswer ? '，已经当资料答案用了' : '（资料上印着答案，先按印的）'}
         </div>
       ) : null}
       {expl || q.explanation ? (

@@ -115,8 +115,8 @@ try {
     // 选三张：第 121 页、第 122 页（第 2 行会出乱码）、一张太小的
     const items = page.locator('[data-testid="import-item"]');
     const files = [
-      // 第 2 题书上手写的答案改过：原来写 A、红笔改成 B（2026-12，用户拍的题书第 177 题那样）
-      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2AtoB') },
+      // 第 2 题旁边黑笔写着 B（只拿来比）；第 4 题原来写 B、红笔改成 A（用户拍的题书第 177 题那样：红笔的当资料答案用）
+      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2B:hand4BtoA') },
       { name: 'p122.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:122:0:garble') },
       { name: 'small.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:123:0', { w: 600, h: 800 }) },
     ];
@@ -151,8 +151,12 @@ try {
     check(`${label}｜第 1 张（第 121 页）的题都列出来了`, await qs1.count(), TRUTH_PAGES.find((p) => p.page === 121).questions.length);
     check(`${label}｜第 1 张没有可疑处`, await shows(page.locator('[data-testid="review-clean"]')), true);
     const hw = page.locator('[data-testid="review-handwritten"]');
-    check(`${label}｜书上手写改过的那道：看得到按改后的 B 比、原来写的是 A`,
-      `${await hw.count()}/${await shows(hw.first()) && (await hw.first().innerText()).includes('书上手写的：B（原来写的 A，后来改成 B）')}`, '1/true');
+    const hwText = (await hw.allInnerTexts()).join(' | ');
+    check(`${label}｜黑笔写的只拿来比、红笔改的写明原来是 B、已经当资料答案用了`,
+      `${await hw.count()}/${await shows(hw.first())}/${hwText.includes('书上手写的：B（只拿来比对，不采用）')}/${hwText.includes('书上红笔写的：A（原来写的 B，后来改成 A），已经当资料答案用了')}`,
+      '2/true/true/true');
+    const q4 = qs1.filter({ has: page.locator('[data-testid="review-handwritten"]', { hasText: '红笔' }) });
+    check(`${label}｜红笔改的那道，资料答案框里就是 A`, await q4.locator('[data-testid="review-answer"]').inputValue(), 'A');
 
     // 改一道题的题干。保存那一下网络断了一次（浏览器报 Failed to fetch）：自动重发，照样存上
     //（2026-12，用户："有的时候保存 Failed to fetch"）
@@ -183,7 +187,8 @@ try {
     await done.locator('a').click();
     check(`${label}｜点过去是这一章的校对页`, await page.waitForURL(/\/admin\/bank\/pubeng-imp/, { timeout: 10000 }).then(() => true).catch(() => false), true);
 
-    // ---- 第三期 D：核答案。第 121 页第 2 题书上手写 B（A 改成的），替身出的答案一律是 A → 只有这一道有疑点 ----
+    // ---- 第三期 D：核答案。第 121 页第 2 题书上黑笔写 B，替身出的答案一律是 A → 只有这一道有疑点
+    //（第 4 题红笔的 A 当了资料答案，和 AI 的一样，不算疑点） ----
     await page.locator('[data-testid="bank-answers-link"]').click();
     const card = page.locator('[data-testid="answers-card"]');
     check(`${label}｜核答案：一题一屏，有疑点的只有 1 题`, (await shows(card)) && /有疑点 1 题/.test(await page.locator('[data-testid="answers-head"]').innerText()), true);
