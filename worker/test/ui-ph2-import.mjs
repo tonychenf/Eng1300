@@ -115,7 +115,8 @@ try {
     // 选三张：第 121 页、第 122 页（第 2 行会出乱码）、一张太小的
     const items = page.locator('[data-testid="import-item"]');
     const files = [
-      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2B') },
+      // 第 2 题书上手写的答案改过：原来写 A、红笔改成 B（2026-12，用户拍的题书第 177 题那样）
+      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2AtoB') },
       { name: 'p122.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:122:0:garble') },
       { name: 'small.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:123:0', { w: 600, h: 800 }) },
     ];
@@ -149,6 +150,9 @@ try {
     const qs1 = page.locator('[data-testid="review-question"]');
     check(`${label}｜第 1 张（第 121 页）的题都列出来了`, await qs1.count(), TRUTH_PAGES.find((p) => p.page === 121).questions.length);
     check(`${label}｜第 1 张没有可疑处`, await shows(page.locator('[data-testid="review-clean"]')), true);
+    const hw = page.locator('[data-testid="review-handwritten"]');
+    check(`${label}｜书上手写改过的那道：看得到按改后的 B 比、原来写的是 A`,
+      `${await hw.count()}/${await shows(hw.first()) && (await hw.first().innerText()).includes('书上手写的：B（原来写的 A，后来改成 B）')}`, '1/true');
 
     // 改一道题的题干。保存那一下网络断了一次（浏览器报 Failed to fetch）：自动重发，照样存上
     //（2026-12，用户："有的时候保存 Failed to fetch"）
@@ -179,7 +183,7 @@ try {
     await done.locator('a').click();
     check(`${label}｜点过去是这一章的校对页`, await page.waitForURL(/\/admin\/bank\/pubeng-imp/, { timeout: 10000 }).then(() => true).catch(() => false), true);
 
-    // ---- 第三期 D：核答案。第 121 页第 2 题书上手写 B，替身出的答案一律是 A → 只有这一道有疑点 ----
+    // ---- 第三期 D：核答案。第 121 页第 2 题书上手写 B（A 改成的），替身出的答案一律是 A → 只有这一道有疑点 ----
     await page.locator('[data-testid="bank-answers-link"]').click();
     const card = page.locator('[data-testid="answers-card"]');
     check(`${label}｜核答案：一题一屏，有疑点的只有 1 题`, (await shows(card)) && /有疑点 1 题/.test(await page.locator('[data-testid="answers-head"]').innerText()), true);
@@ -366,6 +370,39 @@ try {
       check('PC｜网络好了：接着刷，"正在重连"那行没了（刷新没有停）', await stale.waitFor({ state: 'hidden', timeout: 25000 }).then(() => true).catch(() => false), true);
       check('PC｜（前提）刷新进度那几次确实被掐断了，而且自动重试过（不止 1 次）', gets > 1, true);
       await api(`/admin/import/jobs/${bj}/abandon`, 'POST', {});
+
+      // 模型把选项丢了（2026-12 用户的 Word 资料：62 处「选项不齐，认出 0 个」）。拆题时已经自动从原文找回；
+      // 这次上线之前拆好的草稿选项是空的，核对页上一键找回。在手机宽度上点（用户是在手机上核对的）
+      const oj = (await api('/admin/import/jobs', 'POST', { subjectCode: 'pubeng', title: '找回选项' })).id;
+      await api(`/admin/import/jobs/${oj}/pages/1`, 'PUT', { text: ['一、单项选择题',
+        '1. 学习过程中，下面不属于学习者因素的是（ ）', 'A. 已有知识  B. 学习动机  C. 教室灯光  D. 认知风格', '答案：C',
+        '2. 下列关于记忆叙述正确的是（ ）', 'A. 记忆只有一种  B. 遗忘先快后慢', 'C. 复述没有作用  D. 记忆与理解无关',
+        '3. 这道题原文里没有选项（ ）', '答案：A'].join('\n'), source: { kind: 'docx', filename: '复习资料.docx', part: 1, parts: 1 } });
+      await api(`/admin/import/jobs/${oj}/start`, 'POST', {});
+      await fetch(`${STUB}/stats?reset=1`);
+      await fetch(`${STUB}/stats?dropOptions=1`);
+      await page.goto(`${BASE}/admin/import/${oj}`, { waitUntil: 'networkidle' });
+      await tick(page);
+      check('PC｜拆完进核对', await shows(review, 20000), true);
+      const ojQs = (await api(`/admin/import/jobs/${oj}`)).draft.sections.flatMap((x) => x.questions);
+      check('PC｜拆题时模型没给选项，已经从原文找回：第 1、2 题四个选项，第 3 题（原文没有）空的',
+        ojQs.map((x) => (x.options || []).length).join(','), '4,4,0');
+      for (const x of ojQs.slice(0, 2)) await api(`/admin/import/jobs/${oj}/questions/${x.id}`, 'PATCH', { options: null });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${BASE}/admin/import/${oj}`, { waitUntil: 'networkidle' });
+      const fillRow = page.locator('[data-testid="fill-options-row"]');
+      const fillBtn = page.locator('[data-testid="fill-options"]');
+      check('手机｜选项空着的草稿：写着 3 道选择题的选项不齐，「从原文找回选项」看得见、在屏幕里、点得动（高 44px）',
+        `${await shows(fillRow, 15000)}/${/3 道选择题的选项不齐/.test(await textOf(fillRow))}/${await fillBtn.isEnabled({ timeout: 3000 }).catch(() => false)}/${await fillBtn.evaluate((el) => { const r = el.getBoundingClientRect(); return r.right <= window.innerWidth && r.height >= 44; }, null, { timeout: 3000 }).catch(() => false)}`,
+        'true/true/true/true');
+      await fillBtn.click({ timeout: 3000 }).catch(() => {});
+      const fillMsg = page.locator('text=/从原文找回了 2 道题的选项；还有 1 道在原文里没找到/');
+      const optBox = page.locator('[data-testid="review-question"]').first().locator('textarea[placeholder^="选项"]');
+      check('手机｜点了：说找回了 2 道、1 道原文里没有；第 1 题的选项框里是原文的四个；不齐的只剩 1 道',
+        `${await shows(fillMsg, 15000)}/${(await optBox.inputValue().catch(() => '')).split('\n').join('|')}/${/1 道选择题的选项不齐/.test(await textOf(fillRow))}`,
+        'true/A. 已有知识|B. 学习动机|C. 教室灯光|D. 认知风格/true');
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await api(`/admin/import/jobs/${oj}/abandon`, 'POST', {});
     }
 
     check(`${label}｜整个过程没有页面报错`, errors.join(' | ') || '无', '无');

@@ -86,14 +86,23 @@ A -X PUT "$BASE/admin/ai/settings/PARSING" -d "$(jq -n --arg u "$STUB/v1" '{base
 A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/v1" '{baseUrl:$u,apiKey:"stub-key",model:"stub-split"}')" >/dev/null
 
 echo
-echo "== 拍照导入一章：第 121 页，书上第 2、4 题旁边有手写答案 =="
+echo "== 拍照导入一章：第 121 页，书上第 2、4 题旁边有手写答案（第 4 题黑笔写 B、红笔改成 A），第 3 题选项旁有手写批注 =="
 JOB=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"核答案用的一章"}' | jq -r '.id')
-put_page "$JOB" 1 'STUBPAGE:121:0:hand2B:hand4A' >/dev/null
+put_page "$JOB" 1 'STUBPAGE:121:0:hand2B:hand4BtoA:note3' >/dev/null
 A -X POST "$BASE/admin/import/jobs/$JOB/start" -d '{}' >/dev/null
 tick; tick
 A "$BASE/admin/import/jobs/$JOB" > "$WORK/job.json"
 check "拆出 $N 题、第 2、4 题带着手写答案" \
   "$(jq -r '[.draft.sections[].questions[]] | "\(length)/\(map(select(.handwrittenAnswer != null) | "\(.no)=\(.handwrittenAnswer)") | join(","))"' "$WORK/job.json")" "$N/2=B,4=A"
+# 识别出的文字里真有这几处标记（替身照识别提示词的写法标的），后面"拆题时收拾掉了"才有意义
+check "识别出的文字里标着第 4 题的改动、第 3 题的批注" \
+  "$(one "SELECT (instr(text, '【手写：B→A（红笔改）】') > 0) || '/' || (instr(text, '【批注：') > 0) || '/' || (instr(text, '【手写：B】') > 0) FROM import_pages WHERE job_id = '$JOB' AND page_no = 1;")" "1/1/1"
+check "第 4 题按改后的 A 记，原来写的 B 另记着（核对页给人看）；没改过的第 2 题不记" \
+  "$(jq -r '[.draft.sections[].questions[] | select(.no == 2 or .no == 4) | "\(.no):\(.handwrittenAnswer)/\(.handwrittenFrom)"] | join(",")' "$WORK/job.json")" "2:B/null,4:A/B"
+check "手写、批注的标记没进题干和选项（替身照抄进去了，拆题合并时去掉）" \
+  "$(jq -r '[.draft.sections[].questions[] | select(((.stem + ((.options // []) | join(" "))) | contains("【")))] | length' "$WORK/job.json")" "0"
+check "第 3 题的选项 A 还是原文" "$(jq -r '[.draft.sections[].questions[] | select(.no == 3) | .options[0]] | first' "$WORK/job.json")" \
+  "$(node -e "import('./src/ocr-bench/truth-data.js').then((m) => { const t = m.TRUTH_PAGES.find((p) => p.page === 121).text; const l = t.split('\\n')[t.split('\\n').findIndex((x) => x.startsWith('3. ')) + 1]; console.log('A. ' + l.match(/^A\\)\\s*(.+?)\\s{2,}B\\)/)[1]); })")"
 for spec in "6:【低把握】" "8:【题面坏】"; do
   no=${spec%%:*}; mark=${spec#*:}
   qid=$(jq -r --argjson n "$no" '[.draft.sections[].questions[] | select(.no == $n) | .id] | first' "$WORK/job.json")

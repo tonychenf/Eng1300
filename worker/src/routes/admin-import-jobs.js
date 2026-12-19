@@ -9,6 +9,7 @@
 //   PATCH  /jobs/:id/questions/:qid      核对时改题（记下改了哪些字段）
 //   DELETE /jobs/:id/questions/:qid      删掉一道（页眉、说明被当成了题）
 //   POST   /jobs/:id/issues/resolve      可疑处点"没问题"
+//   POST   /jobs/:id/fill-options        选项不齐的选择题从原文找回选项（拆题时模型丢了的）
 //   POST   /jobs/:id/pages/:no/ok        这页没问题（这一页的可疑处都算处理了）
 //   PUT    /jobs/:id/pages/:no/retake    重拍：只重新识别、重新拆这一页
 //   POST   /jobs/:id/resplit             拆题失败后重拆：拆好的批留着，只重拆没拆成的批
@@ -22,6 +23,7 @@ import { auditStmt } from '../lib/audit.js';
 import { planGroupImport } from '../import/group-import.js';
 import { checkDraft } from '../lib/import-checks.js';
 import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel } from '../lib/import-queue.js';
+import { fillOptionsFromSource } from '../lib/import-options.js';
 
 export const importJobsRouter = new Hono();
 
@@ -346,6 +348,25 @@ importJobsRouter.post('/jobs/:id/issues/resolve', async (c) => {
   job.draft.resolved = [...new Set([...(job.draft.resolved || []), ...ids.map(String)])];
   await saveDraft(db, job.job_id, job.draft, '待核对');
   return c.json({ ok: true, resolved: job.draft.resolved.length });
+});
+
+// 拆题合并时已经自动找过一遍（assembleSplit）；这个给那之前拆好、已经在核对的草稿用，也给改了题型之后再找一次。
+// 只动选项不齐的选择题，跑几遍结果一样（页面断网重发也不会多做什么）。不记进 edited：不是人改的
+importJobsRouter.post('/jobs/:id/fill-options', async (c) => {
+  const db = c.env.DB;
+  const job = await loadJob(db, c.req.param('id'));
+  if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
+  if (job.status !== '待核对' || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}，现在不能改题`);
+  const { results: pages } = await db.prepare(
+    `SELECT page_no, text FROM import_pages WHERE job_id = ? AND status = '已识别' ORDER BY page_no`
+  ).bind(job.job_id).all();
+  const types = await subjectTypes(db, job.subject_id);
+  const { filled, missing } = fillOptionsFromSource(job.draft.sections, pages.map((p) => ({ pageNo: p.page_no, text: p.text || '' })), types);
+  if (filled.length) {
+    const r = await saveDraft(db, job.job_id, job.draft, '待核对');
+    if (!r.meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
+  }
+  return c.json({ ok: true, filled: filled.length, missing });
 });
 
 importJobsRouter.post('/jobs/:id/pages/:no/ok', async (c) => {

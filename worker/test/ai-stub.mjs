@@ -180,6 +180,7 @@ let splitCalls = 0;
 //   flaky=K      接下来 K 次提示里带 STUBSPLITFLAKY 的拆题调用回 HTTP flakyStatus（默认 500；429 是限流）
 //                flakyRetryAfter=S 时那几次回复带 Retry-After: S（服务商说多少秒以后再来）
 //   splitDelay=MS 每次拆题调用等这么久才回（量同时在拆几批：splitMaxInflight）
+//   dropOptions=1 照真模型（2026-12 用户的 Word 资料）把选择题的选项整个丢掉：options 一律回 null，题干、答案照常
 // splitLog 记每次拆题调用拆的是哪几页、几道题、看没看到上一批的尾巴
 let splitMax = 0;
 let flakyLeft = 0;
@@ -188,6 +189,7 @@ let flakyRetryAfter = null;
 let splitDelay = 0;
 let splitInflight = 0;
 let splitMaxInflight = 0;
+let dropOptions = false;
 const splitLog = [];
 // 照转写稿的格式拆：每个【第 N 张照片】块里，"数字. 题干"起一道题，下面的 A) B) C) D) 是选项。
 // 后一段标 continues: true（转写稿的选择题一组一直往下编号），由 Worker 并回去。
@@ -203,8 +205,6 @@ function stubSplit(prompt) {
   for (const [, pageNo, text] of blocks) {
     inKey = false;   // 答案表只管它所在的那一页 / 段
     for (const ln of text.split('\n')) {
-      const hw = ln.match(/^【手写】(\d+)=(\S+)$/);
-      if (hw) { const t = questions.find((x) => x.no === Number(hw[1])); if (t) t.handwrittenAnswer = hw[2]; continue; }
       if (/^【工作表/.test(ln)) continue;
       if (/^参考答案/.test(ln.trim())) { inKey = true; continue; }
       if (inKey) {
@@ -235,8 +235,11 @@ function stubSplit(prompt) {
       const m = ln.match(/^(\d+)\.\s+(.*)$/);
       if (m) {
         const pic = m[2].includes('[图]');
+        // 题号行末尾识别时标的【手写：…】：照抄进 handwrittenAnswer（改过的「B→A（红笔改）」也原样抄），
+        // 题干里也不去掉——照一个偷懒的模型，由 Worker 收拾（validateSplit）
+        const hw = m[2].match(/【手写：([^】]*)】/);
         questions.push({ no: Number(m[1]), questionType: 'single_choice', stem: m[2].replace(/\s*\[图\]/g, ''), options: [], answer: null, explanation: null,
-          handwrittenAnswer: null, pageNo: Number(pageNo), doubt: pic ? '要看图' : null });
+          handwrittenAnswer: hw ? hw[1] : null, pageNo: Number(pageNo), doubt: pic ? '要看图' : null });
         continue;
       }
       const q = questions[questions.length - 1];
@@ -245,6 +248,7 @@ function stubSplit(prompt) {
       for (const o of ln.matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)) q.options.push(`${o[1]}. ${o[2].trim()}`);
     }
   }
+  if (dropOptions) for (const q of questions) q.options = null;
   return { sections: [{ type: '选择填空', title: '单项选择题', passage: null, printedCount: null, continues: prompt.includes('上一段最后一部分'), questions }], answerKey };
 }
 
@@ -259,8 +263,9 @@ const server = http.createServer((req, res) => {
     if (q.get('reset') === '1') {
       pointsMaxInflight = 0; pointsCalls = 0; thinkingRejects = 0; importOcrCalls.length = 0; splitCalls = 0;
       splitMax = 0; flakyLeft = 0; flakyStatus = 500; flakyRetryAfter = null; splitLog.length = 0;
-      splitDelay = 0; splitMaxInflight = 0;
+      splitDelay = 0; splitMaxInflight = 0; dropOptions = false;
     }
+    if (q.has('dropOptions')) dropOptions = q.get('dropOptions') === '1';
     if (q.has('splitMax')) splitMax = Number(q.get('splitMax'));
     if (q.has('flaky')) {
       flakyLeft = Number(q.get('flaky')); flakyStatus = Number(q.get('flakyStatus') || 500);
@@ -288,7 +293,9 @@ const server = http.createServer((req, res) => {
       //   STUBPAGE:<转写稿页码>:<改掉的小写字母数>[:garble][:bad]
       //     garble → 第一遍在第 2 行插一个 □（体检命中、会再识别一遍；第二遍不插，两次不一致）
       //     bad    → 识别出的文字里带 STUBSPLITBAD，拆题那一步回一个形状不对的结果
-      //     hand<题号><答案> → 页末加一行"【手写】题号=答案"，拆题时记成那道题的 handwrittenAnswer
+      //     hand<题号><答案>[to<改成的>] → 那道题的题号行末尾加「【手写：答案】」（改过的「【手写：B→A（红笔改）】」），
+      //                    照识别提示词的写法；拆题时原样抄进 handwrittenAnswer
+      //     note<题号>     → 那道题选项 A 后面加「【批注：生词意思】」（做题人的笔记），拆题时照抄进选项
       //   STUBFAIL → 这一页识别失败（500）
       const img = (b.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content : []))
         .find((x) => x.type === 'image_url')?.image_url?.url;
@@ -332,7 +339,16 @@ const server = http.createServer((req, res) => {
       if (flags.includes('garble') && !importImg.alt) lines[1] = `□${lines[1]}`;
       if (flags.includes('bad')) lines.push('STUBSPLITBAD');
       // hand<题号><答案>：书上这道题旁边有手写答案（第三期 D：拆题时读出来，出完 AI 答案后拿去比）
-      for (const f of flags) { const h = f.match(/^hand(\d+)([A-Z]+)$/); if (h) lines.push(`【手写】${h[1]}=${h[2]}`); }
+      for (const f of flags) {
+        const h = f.match(/^hand(\d+)([A-Z]+)(?:to([A-Z]+))?$/);
+        const n = f.match(/^note(\d+)$/);
+        const at = (no) => lines.findIndex((l) => l.startsWith(`${no}. `));
+        if (h) {
+          const mark = h[3] ? `【手写：${h[2]}→${h[3]}（红笔改）】` : `【手写：${h[2]}】`;
+          if (at(h[1]) >= 0) lines[at(h[1])] += `  ${mark}`; else lines.push(mark);
+        }
+        if (n && at(n[1]) >= 0) lines[at(n[1]) + 1] = lines[at(n[1]) + 1].replace(/^(A\)\s*.+?)(\s{2,}B\))/, '$1 【批注：生词意思】$2');
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: `【页码】${page}\n${lines.join('\n')}` } }],
         usage: { prompt_tokens: 1000, completion_tokens: 500 } }));
