@@ -32,6 +32,11 @@ const GROUP_ID_RE = /^[a-z][a-z0-9-]{1,63}$/;
 export const MAX_BYTES = 10 * 1024 * 1024;
 // D1 一批语句的条数上限没有明文保证，分批发，不赌。
 const BATCH = 40;
+// 出答案一次请求最多出这么多道（2026-12，AI 拆题导入一份资料一百多道题）。Workers 免费计划一次请求最多发 50 个
+// 子请求，一道题至少调一次 AI，写坏了 JSON 再调一次、被限流还要再发：一百多道一口气出，后面的题全报"子请求太多"，
+// 资料上带答案的那些就只落了答案、没有解析。所以分批：回 next（从哪道接着出）和 remaining（后面还有几道），
+// 页面接着调（web/src/lib/ai-answers.js），直到出完。?limit= 可以改这个数（测试一次出完一章用），最多 100
+export const ANSWER_GEN_PER_REQUEST = 20;
 
 const bad = (c, status, error, message, extra = {}) =>
   c.json({ error, message, ...extra }, status);
@@ -320,14 +325,27 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
       '（三项都可自由填写）。');
   }
 
+  // 从哪道接着出：上一批最后那道的 (ord, question_id)。ord 在一章里不保证唯一，所以带上题号
+  const limit = Math.min(100, Math.max(1, Math.floor(Number(c.req.query('limit'))) || ANSWER_GEN_PER_REQUEST));
+  const qOrd = c.req.query('afterOrd');
+  const afterOrd = qOrd != null && qOrd !== '' && Number.isFinite(Number(qOrd)) ? Number(qOrd) : null;
+  const afterId = c.req.query('afterId') || '';
+  const cursor = afterOrd == null ? ['', [examId]]
+    : [' AND (q.ord > ? OR (q.ord = ? AND q.question_id > ?))', [examId, afterOrd, afterOrd, afterId]];
   const { results: rows } = await db.prepare(
     `SELECT q.question_id, q.ord, q.question_type, q.stem, q.options, q.answer_explanation, f.book_answer
        FROM questions q LEFT JOIN answer_review_flags f ON f.question_id = q.question_id
-      WHERE q.exam_id = ? AND q.answer_state = '缺答案' ORDER BY q.ord`
-  ).bind(examId).all();
+      WHERE q.exam_id = ? AND q.answer_state = '缺答案'${cursor[0]} ORDER BY q.ord, q.question_id LIMIT ?`
+  ).bind(...cursor[1], limit).all();
   if (!rows.length) {
-    return c.json({ ok: true, generated: 0, failures: [], message: '这一章没有缺答案的题' });
+    return c.json({ ok: true, generated: 0, attempted: 0, remaining: 0, next: null, failures: [], message: '这一章没有缺答案的题' });
   }
+  // 这一批之后还有几道缺答案的（这一批里没出来的不算：它们已经试过了，接着出的是后面的）
+  const last = rows.at(-1);
+  const after = await db.prepare(
+    `SELECT COUNT(*) AS n FROM questions WHERE exam_id = ? AND answer_state = '缺答案' AND (ord > ? OR (ord = ? AND question_id > ?))`
+  ).bind(examId, last.ord, last.ord, last.question_id).first();
+  const remaining = Number(after?.n || 0);
   const { results: itemRows } = await db.prepare(
     `SELECT i.question_id, i.item_ord, i.item_kind FROM question_items i
        JOIN questions q ON q.question_id = i.question_id
@@ -473,6 +491,8 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
     ok: true,
     generated: generated.length,
     attempted: questions.length,
+    remaining,
+    next: remaining ? { afterOrd: last.ord, afterId: last.question_id } : null,
     failures,
     // 用的是哪一档配置要报出来。回落时（比如没配文字解析、沿用了图片解析那档）
     // 管理员以为在用自己配的模型，而时延、账单、效果都来自另一个——三者对不上又没线索。

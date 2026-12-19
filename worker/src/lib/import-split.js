@@ -6,6 +6,7 @@
 //   （2026-12 用户："把已经拆过的题保留，只重新拆那些拆题失败的"）。
 //   超时、写到上限被截断、回的不是 JSON 的那批切成两半再拆（halvePiece）；服务商临时出错的下一分钟再试；
 //   同一批试了 SPLIT_MAX_ATTEMPTS 次还不行才记失败，拆好的批留着，「重新拆题」只拆没拆成的。
+//   限流、过载（429、503）不算次数，往后排着等（busyBackoffSec），见 import-queue.js 的 runPiece。
 // **不拿半份拆题结果去核对**：所有批都拆好才合并成草稿——缺了的那几页在核对页上看起来就像"这几页没有题"。
 // 模型写得不规矩但意思明白的（题型写成中文名、页号写错、选项写成对象），按规则纠正、写进 doubt 让人核对，
 // 不再整批作废重来（validateSplit）。
@@ -17,7 +18,7 @@
 //   题后印着的（「答案：B」、题干括号里已经填好的）写进这道题的 answer，解析写进 explanation；
 //   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
 //   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
-import { chat, costOf } from './ai.js';
+import { AI_BUSY_STATUS, chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
@@ -32,6 +33,15 @@ export const SPLIT_TAIL_CHARS = 600;
 export const SPLIT_TIMEOUT_MS = 120000;
 // 同一批（切不动了的）最多试几次，到了才记失败
 export const SPLIT_MAX_ATTEMPTS = 3;
+// 服务商限流、过载（429、503）的批不算在上面那 3 次里：限流是整个账号一分钟里用多了，
+// 换一批、再试一次都一样，等一会儿就好。按 1、2、4、8、15 分钟往后排，被拒满这么多次（约半小时）才记失败。
+export const SPLIT_MAX_BUSY = 6;
+export const SPLIT_BUSY_BACKOFF_MIN = [1, 2, 4, 8, 15];
+/** 第 n 次（从 1 起）被限流以后隔多少秒再试；服务商说了 Retry-After 的，不早于它 */
+export function busyBackoffSec(n, retryAfterMs = null) {
+  const min = SPLIT_BUSY_BACKOFF_MIN[Math.min(Math.max(n, 1), SPLIT_BUSY_BACKOFF_MIN.length) - 1];
+  return Math.max(min * 60, Math.ceil((retryAfterMs || 0) / 1000));
+}
 // 一页里的一截至少这么多字才再切：再短切了也快不了多少，还把题拆散
 export const SPLIT_MIN_PIECE_CHARS = 300;
 
@@ -521,13 +531,16 @@ export function splitFailure(e) {
     ai_unavailable: '连不上 AI 服务',
     ai_not_configured: '「文字解析 AI」和「图片解析 AI」都没配',
     split_page_missing: e?.message,
-    ai_error: e?.status === 429 ? 'AI 服务限流（一分钟内请求太多）'
+    ai_error: e?.status === 429 ? 'AI 服务商限流（这个账号一分钟内用得太多）'
+      : e?.status === 503 ? `AI 服务商那边忙不过来（HTTP 503${providerMsg ? `：${providerMsg}` : ''}）`
       : `AI 服务报错（HTTP ${e?.status ?? '?'}${providerMsg ? `：${providerMsg}` : ''}）`,
   };
   return {
     code,
     reason: reasons[code] || `模型回的格式不对：${String(e?.message || e).slice(0, 120)}`,
     shrink: ['ai_timeout', 'ai_truncated', 'ai_bad_json'].includes(code),
+    // 等一会儿就好的：不算重试次数、往后排、这次醒来不再领新的批
+    busy: code === 'ai_error' && AI_BUSY_STATUS.has(e?.status),
   };
 }
 

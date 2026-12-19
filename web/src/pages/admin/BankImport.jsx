@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { get, post, postRaw } from '../../api.js';
+import { get, postRaw } from '../../api.js';
 import { Alert, Loading, PageHead } from '../../components/ui.jsx';
+import { generateAllAnswers } from '../../lib/ai-answers.js';
 
 // 后台上传原始资料（§6.4.3、N6b）。
 //
@@ -87,7 +88,8 @@ export default function BankImport() {
         // 接着自动生成候选答案。**这一步失败不算整件事失败**：题面已经入库了。
         setBusy('ai');
         try {
-          setAiResult(await post(`/admin/bank/exams/${r.groupId}/ai-answers`));
+          // 一批 20 道，一批一批出到完（lib/ai-answers.js）
+          setAiResult(await generateAllAnswers(r.groupId));
         } catch (e) {
           setAiResult({ ok: false, failedWholeStep: e.message });
         }
@@ -303,6 +305,7 @@ function AiReport({ data }) {
       <p className="small">
         生成 {data.generated} / {data.attempted} 道，全部落在「待核」。
         {data.failures?.length ? ` 另有 ${data.failures.length} 道没生成出来，仍是「缺答案」。` : ''}
+        {data.interrupted ? ` 还剩 ${data.remaining} 道没做就停了：${data.interrupted}` : ''}
         {data.withoutExplanation?.length
           ? ` 其中 ${data.withoutExplanation.length} 道只有答案、没有解析，校对时可以补。` : ''}
         {data.withNewPoints

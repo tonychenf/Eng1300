@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, get, patch, post, put } from '../../api.js';
+import { api, get, patch, post, postIdempotent, put } from '../../api.js';
 import { Alert, Loading, PageHead } from '../../components/ui.jsx';
 import { formatBeijing } from '../../lib/time.js';
 import { assessFile, prepareUpload } from '../../lib/photo-qc.js';
+import { generateAllAnswers } from '../../lib/ai-answers.js';
 
 // AI 拆题导入（改进阶段 2 第三期，PRD 7.1）。三个页面：
 //   /admin/import/new        选学科、传照片（当场质检：拍坏的不让传）、预估确认、开始
@@ -303,15 +304,22 @@ export function ImportJob() {
   const [pageIdx, setPageIdx] = useState(0);
   const [busy, setBusy] = useState('');
   const [committed, setCommitted] = useState(null);
+  // 刷新进度时网络断了：页面上的内容照旧（是上一次的），写一行"正在重连"，接着刷——不当成出错。
+  // 以前一次没刷到就停了（下一次刷新挂在 data 变化上，没刷到 data 就不变），页面停在"Failed to fetch"不动了
+  const [stale, setStale] = useState('');
+  const [retryTick, setRetryTick] = useState(0);
 
-  const load = () => get(`/admin/import/jobs/${jobId}`).then((d) => { setData(d); return d; }).catch((e) => setError(e.message));
+  const load = () => get(`/admin/import/jobs/${jobId}`).then((d) => { setData(d); setStale(''); return d; }).catch((e) => {
+    if (e.code === 'network' || e.code === 'gateway') { setStale(e.message); setRetryTick((n) => n + 1); } else setError(e.message);
+  });
   useEffect(() => { load(); }, [jobId]);
-  // 排队识别、拆题时每 5 秒看一次进度（后台在跑，关了页面也继续）
+  // 排队识别、拆题时每 5 秒看一次进度（后台在跑，关了页面也继续）；网络断了 10 秒后再看（第一次就没打开的也一样）
   useEffect(() => {
-    if (!data || !BUSY.includes(data.job.status)) return undefined;
-    const t = setTimeout(load, 5000);
+    const polling = data && BUSY.includes(data.job.status);
+    if (!polling && !stale) return undefined;
+    const t = setTimeout(load, stale ? 10000 : 5000);
     return () => clearTimeout(t);
-  }, [data]);
+  }, [data, retryTick]);
 
   const pages = data?.pages || [];
   const issues = data?.issues || [];
@@ -319,13 +327,18 @@ export function ImportJob() {
   const shown = useMemo(() => (onlyIssues ? pages.filter((p) => pending(p).length) : pages), [data, onlyIssues]);
   const cur = shown[Math.min(pageIdx, Math.max(0, shown.length - 1))];
 
+  // 做成了再刷新页面数据。刷新没刷到不算这一下没做成（以前两件事一起报"Failed to fetch"，
+  // 存上了也像没存上）；出错时说清是哪一步
   async function act(label, fn) {
     setError(''); setMsg(''); setBusy(label);
-    try { const r = await fn(); await load(); return r; } catch (e) { setError(e.message); return null; } finally { setBusy(''); }
+    let r;
+    try { r = await fn(); } catch (e) { setError(`${label}没成功：${e.message}`); setBusy(''); return null; }
+    try { await load(); } finally { setBusy(''); }
+    return r;
   }
 
   if (error && !data) return <Alert>{error}</Alert>;
-  if (!data) return <Loading />;
+  if (!data) return stale ? <p className="small muted" data-testid="import-stale">{stale}（10 秒后自动再连）</p> : <Loading />;
   const { job, progress } = data;
   const left = progress.queued;
   return (
@@ -333,6 +346,7 @@ export function ImportJob() {
       <PageHead title={job.title} desc={`${job.subjectName} · AI 拆题导入`} />
       <p className="small"><Link to="/admin/import/new">← 导入资料</Link></p>
       {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
+      {stale ? <p className="small muted" data-testid="import-stale" style={{ margin: '0 0 12px' }}>刷新进度没连上，正在重连…（下面是上一次刷到的）</p> : null}
       {msg ? <div style={{ marginBottom: 12 }}><Alert kind="success">{msg}</Alert></div> : null}
 
       <div className="card card-pad" data-testid="import-progress" style={{ marginBottom: 12 }}>
@@ -376,15 +390,21 @@ export function ImportJob() {
 const PIECE_BADGE = { 已拆: 'ok', 失败: 'danger', 拆题中: 'info', 待拆: 'gray' };
 function SplitProgress({ split, failed }) {
   const retrying = split.pieces.filter((p) => p.status === '待拆' && p.error);
+  const waiting = split.pieces.some((p) => p.busy && p.status !== '已拆' && p.status !== '失败');
   return (
     <div data-testid="split-progress" style={{ marginTop: 8 }}>
       <p className="small" style={{ margin: 0 }}>
         分 {split.total} 批交给 AI 拆，已拆好 <b data-testid="split-done">{split.done}</b> 批{split.failed ? `，${split.failed} 批没拆成` : ''}。
         {failed ? '' : '拆好的每一批都存下了，关了页面也不会丢。'}
       </p>
+      {!failed && waiting ? (
+        <p className="small" data-testid="split-busy" style={{ margin: '4px 0 0' }}>
+          AI 服务商限流了（这个账号一分钟内用得太多）：已经自动放慢、一批一批来，等它缓过来接着拆，不用点「重新拆题」。
+        </p>
+      ) : null}
       {!failed && retrying.length ? (
         <p className="tiny muted" style={{ margin: '4px 0 0' }}>
-          {retrying.map((p) => `${p.label}：${p.error}`).join('；')}——会自动再试。
+          {retrying.map((p) => `${p.label}：${p.error}`).join('；')}{retrying.every((p) => p.busy) ? '' : '——会自动再试'}。
         </p>
       ) : null}
       {failed ? (
@@ -405,7 +425,7 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
   const { issues, pendingIssues, draft, types } = data;
   const jobIssues = issues.filter((i) => i.pageNo == null || i.scope === 'job');
   const qsOn = (p) => draft.sections.flatMap((s, si) => s.questions.map((q) => ({ ...q, si, section: s }))).filter((q) => q.pageNo === p.pageNo);
-  const resolve = (ids) => act('处理可疑处', () => post(`/admin/import/jobs/${jobId}/issues/resolve`, { ids }));
+  const resolve = (ids) => act('处理可疑处', () => postIdempotent(`/admin/import/jobs/${jobId}/issues/resolve`, { ids }));
   async function retakePage(file) {
     if (!file) return;
     const edited = cur ? qsOn(cur).filter((q) => (draft.edited || {})[q.id]).length : 0;
@@ -421,12 +441,16 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
     if (!r) return;
     onCommitted(r);
     setMsg(`已入库 ${r.questions} 道题，正在生成答案和解析…`);
+    // 一批 20 道，一批一批出到完（一百多道一次出不完，见 lib/ai-answers.js）；每出完一批报一次进度
     try {
-      const a = await post(`/admin/bank/exams/${r.examId}/ai-answers`);
+      const a = await generateAllAnswers(r.examId, {
+        onProgress: (p) => setMsg(`已入库 ${r.questions} 道题，正在生成答案和解析…（已做 ${p.attempted} 道，还剩 ${p.remaining} 道）`),
+      });
       setMsg(`已入库 ${r.questions} 道题；AI 生成了 ${a.generated} / ${a.attempted} 道的答案和解析（待你核对）` +
-        `${a.withMaterialAnswer ? `，其中 ${a.withMaterialAnswer} 道按资料上的答案出` : ''}。`);
+        `${a.withMaterialAnswer ? `，其中 ${a.withMaterialAnswer} 道按资料上的答案出` : ''}。` +
+        (a.interrupted ? `还剩 ${a.remaining} 道没做：${a.interrupted}` : ''));
     } catch (e) {
-      setMsg(`已入库 ${r.questions} 道题；生成答案这一步没成功（${e.message}），可以到校对页再点「AI 生成答案」。`);
+      setMsg(`已入库 ${r.questions} 道题；生成答案这一步没成功（${e.message}）。题已经在题库里了，可以在校对页逐题填答案。`);
     }
   }
 
@@ -473,7 +497,7 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
             {cur.textAlt ? (<><div className="tiny muted">第二遍识别：</div><pre className="bench-text" style={{ whiteSpace: 'pre-wrap' }}>{cur.textAlt}</pre></>) : null}
           </details>
           <div className="row" style={{ gap: 8 }}>
-            <button className="btn sm" data-testid="review-page-ok" disabled={Boolean(busy)} onClick={() => act('这页没问题', () => post(`/admin/import/jobs/${jobId}/pages/${cur.pageNo}/ok`))}>这页没问题</button>
+            <button className="btn sm" data-testid="review-page-ok" disabled={Boolean(busy)} onClick={() => act('这页没问题', () => postIdempotent(`/admin/import/jobs/${jobId}/pages/${cur.pageNo}/ok`))}>这页没问题</button>
             {cur.source ? null : (
               <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>这页重拍
                 <input type="file" accept="image/*" className="visually-hidden" data-testid="review-retake"

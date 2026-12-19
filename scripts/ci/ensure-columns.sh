@@ -127,6 +127,9 @@ SPECS=(
   # 改进阶段 2 第三期（AI 拆题导入）：出自第几页、核对时改过哪些字段。别的来源的题空着，不回填
   "questions|source_page|INTEGER"
   "questions|edited_fields|TEXT"
+  # 拆题限流了往后排（2026-12）：0025 建的表上线之后才加的两列。带默认值 / 空就是"没限流过"，不回填
+  "import_split_chunks|rate_hits|INTEGER NOT NULL DEFAULT 0"
+  "import_split_chunks|next_try_at|TEXT"
 )
 
 # 补完列还要**回填**：新库从建表语句和种子里就带着值，旧库补出来的列全是 NULL，

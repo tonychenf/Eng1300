@@ -17,6 +17,30 @@ const DEFAULT_MAX_TOKENS = 2000;
 const NO_THINKING_PARAM = new Set();
 const rejectsThinkingParam = (status, data) => status >= 400 && status < 500 && /enable_thinking/i.test(JSON.stringify(data ?? ''));
 
+// 服务商说"忙"：429 是限流（每分钟请求数、token 数到顶了），503 是模型那边过载。两种都是等一会儿就好，
+// 当场等几秒再发（2026-12，用户：拆题、出答案时常报"请求太多，被限流了"）。被拒的那几次不记用量、
+// 不算练习的每日次数——服务商在排队前就拒了，没花钱；只记最后那一次的结果。
+// 服务商带了 Retry-After 就按它等；它要的超过 30 秒就不当场等了，报回去（拆题按它往后排）。
+// 调用方设了时限（学员在页面上等着的练习批改）的，
+// 等完会超时就不等了，直接报限流。测试里用 AI_RETRY_DELAYS_MS（逗号分隔的毫秒数）调短。
+export const AI_BUSY_STATUS = new Set([429, 503]);
+const AI_RETRY_DELAYS_MS = [2000, 6000];
+const RETRY_AFTER_CAP_MS = 30000;
+function retryDelays(env) {
+  const raw = env?.AI_RETRY_DELAYS_MS;
+  if (raw == null || raw === '') return AI_RETRY_DELAYS_MS;
+  return String(raw).split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+}
+/** Retry-After 头：秒数或 HTTP 日期，换成毫秒；没有、读不懂就是 null */
+export function retryAfterMs(value, now = Date.now()) {
+  if (value == null || value === '') return null;
+  const s = String(value).trim();
+  if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s) * 1000);
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : Math.max(0, t - now);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
  * 取某用途的 AI 配置。
  *
@@ -140,6 +164,7 @@ export async function chat(env, opts) {
   const ctrl = timeoutMs ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   let resp, data;
+  let retryAfter = null;
   const send = async () => {
     const r = await fetch(`${cfg.base_url.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
@@ -150,8 +175,15 @@ export async function chat(env, opts) {
       body: JSON.stringify(body),
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
-    return [r, await r.json()];
+    // 出错时回的不一定是 JSON（网关的 502/503 是一页 HTML、限流有时只回一行字）。
+    // 以前直接 r.json()，解析失败落进下面的 catch，报成"连不上 AI 服务"，真正的状态码丢了
+    const text = await r.text();
+    let parsed;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = r.ok ? undefined : { message: text.slice(0, 200) }; }
+    if (parsed === undefined) throw new Error(`AI 服务回的不是 JSON：${text.slice(0, 80)}`);
+    return [r, parsed];
   };
+  const delays = retryDelays(env);
   try {
     [resp, data] = await send();
     // 这个模型不认 enable_thinking：去掉重发一次（被拒的那次不算用量——服务商在校验参数时就拒了）
@@ -160,6 +192,18 @@ export async function chat(env, opts) {
       delete body.enable_thinking;
       [resp, data] = await send();
     }
+    for (let i = 0; AI_BUSY_STATUS.has(resp.status) && i < delays.length; i++) {
+      retryAfter = retryAfterMs(resp.headers.get('retry-after'));
+      // 服务商说要等很久（超过 30 秒）：当场等不值，直接报回去，由调用方安排（拆题按它往后排）
+      if (retryAfter != null && retryAfter > RETRY_AFTER_CAP_MS) break;
+      // 抖一抖：几个并发的调用一起被拒，别又一起回来
+      let wait = Math.round(delays[i] * (0.8 + Math.random() * 0.4));
+      if (retryAfter != null) wait = Math.max(wait, retryAfter);
+      if (timeoutMs && Date.now() - started + wait >= timeoutMs) break;
+      await sleep(wait);
+      [resp, data] = await send();
+    }
+    if (AI_BUSY_STATUS.has(resp.status)) retryAfter = retryAfterMs(resp.headers.get('retry-after'));
   } catch (e) {
     const timedOut = ctrl?.signal.aborted;
     await logUsage(env, {
@@ -183,6 +227,8 @@ export async function chat(env, opts) {
     err.code = 'ai_error';
     err.status = resp.status;
     err.detail = data;
+    // 服务商说了多久以后再来（拆题按它安排下一次，不早于它）
+    if (retryAfter != null) err.retryAfterMs = retryAfter;
     throw err;
   }
 

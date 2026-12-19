@@ -25,6 +25,7 @@ cat > .dev.vars <<'VARS'
 JWT_SECRET=test-secret-uiimp
 SETUP_TOKEN=test-setup-uiimp
 ENCRYPTION_KEY=test-encryption-key-uiimp
+AI_RETRY_DELAYS_MS=20,20
 VARS
 for m in migrations/*.sql; do
   npx wrangler d1 execute "$D1_NAME" --local --file="$m" >/dev/null 2>&1 || { echo "执行 $m 失败"; exit 1; }

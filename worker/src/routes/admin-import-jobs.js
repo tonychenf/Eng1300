@@ -246,7 +246,7 @@ importJobsRouter.get('/jobs/:id', async (c) => {
   const count = (st) => pages.filter((p) => p.status === st).length;
   // 分批拆题的进度：拆题中、失败时页面上列出每一批（拆好了没有、没拆成的原因）
   const { results: chunks } = await db.prepare(
-    `SELECT page_from, off_from, off_to, pages_json, status, attempts, error FROM import_split_chunks
+    `SELECT page_from, off_from, off_to, pages_json, status, attempts, rate_hits, error FROM import_split_chunks
       WHERE job_id = ? ORDER BY page_from, off_from`
   ).bind(job.job_id).all();
   const pageMap = new Map(pages.map((p) => [p.page_no, { source: p.src_kind ? { kind: p.src_kind } : null }]));
@@ -257,6 +257,8 @@ importJobsRouter.get('/jobs/:id', async (c) => {
     pieces: chunks.map((r) => ({
       label: pieceLabel({ pages: JSON.parse(r.pages_json), offFrom: r.off_from, offTo: r.off_to }, pageMap),
       status: r.status, attempts: r.attempts, error: r.error,
+      // 被服务商限流过（往后排着等的）。页面据此说"已经自动放慢，不用点重新拆题"
+      busy: Number(r.rate_hits || 0) > 0,
     })),
   } : null;
   return c.json({
@@ -404,10 +406,10 @@ importJobsRouter.post('/jobs/:id/resplit', async (c) => {
     await db.prepare(`UPDATE import_jobs SET status = '识别中', error = NULL, updated_at = datetime('now') WHERE job_id = ? AND status = '失败'`).bind(job.job_id).run();
     return c.json({ ok: true, status: '识别中', kept: 0, retry: 0 });
   }
-  // 拆好的批留着，没拆成的（和没来得及拆的）放回待拆、次数从头算
+  // 拆好的批留着，没拆成的（和没来得及拆的）放回待拆、次数（含限流的回数和等待）从头算
   const r = await db.batch([
     db.prepare(`UPDATE import_jobs SET status = '拆题中', error = NULL, updated_at = datetime('now') WHERE job_id = ? AND status = '失败'`).bind(job.job_id),
-    db.prepare(`UPDATE import_split_chunks SET status = '待拆', attempts = 0, updated_at = datetime('now')
+    db.prepare(`UPDATE import_split_chunks SET status = '待拆', attempts = 0, rate_hits = 0, next_try_at = NULL, updated_at = datetime('now')
                  WHERE job_id = ? AND status <> '已拆' AND EXISTS (SELECT 1 FROM import_jobs WHERE job_id = ? AND status = '拆题中')`).bind(job.job_id, job.job_id),
   ]);
   if (!r[0].meta.changes) return bad(c, 409, 'not_failed', '任务的状态刚变过，刷新再看');

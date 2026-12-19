@@ -44,6 +44,7 @@ cat > .dev.vars <<'VARS'
 JWT_SECRET=test-secret-ph2imp
 SETUP_TOKEN=test-setup-ph2imp
 ENCRYPTION_KEY=test-encryption-key-ph2imp
+AI_RETRY_DELAYS_MS=20,20
 VARS
 for m in migrations/*.sql; do
   npx wrangler d1 execute "$D1_NAME" --local --file="$m" >/dev/null 2>&1 || { echo "迁移 $m 失败"; exit 1; }
@@ -327,9 +328,9 @@ A -X PUT "$BASE/admin/ai/settings/TEXT_PARSING" -d "$(jq -n --arg u "$STUB/v1" -
 
 echo
 echo "== 分批拆题：拆好的批留着、只重拆没拆成的；没拆成的下一分钟自动再试；太长的切两半（2026-12）=="
-put_raw() {   # 任务 页序 文字（当成一份 5 段的 Word 里的第几段）
+put_raw() {   # 任务 页序 文字 [一共几段，默认 5]（当成一份 Word 里的第几段）
   code -X PUT "$BASE/admin/import/jobs/$1/pages/$2" -H "Authorization: Bearer $ADMIN" \
-    -d "$(jq -nc --arg t "$3" --argjson k "$2" '{text: $t, source: {kind: "docx", filename: "分批.docx", part: $k, parts: 5}}')"
+    -d "$(jq -nc --arg t "$3" --argjson k "$2" --argjson n "${4:-5}" '{text: $t, source: {kind: "docx", filename: "分批.docx", part: $k, parts: $n}}')"
 }
 qs() {   # 从第几题起、几道、题干补多长（让一页够长、切得动）
   local i pad=${3:-}
@@ -341,18 +342,18 @@ put_raw "$FLK" 5 "$(qs 13 3)
 STUBSPLITFLAKY" >/dev/null
 A -X POST "$BASE/admin/import/jobs/$FLK/start" -d '{}' >/dev/null
 curl -s -o /dev/null "$STUB/stats?reset=1"
-curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=429"
+curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=500"
 tick
 A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
 check "（前提）5 段分成 2 批：第 1–4 段一批、第 5 段一批" "$(jq -r '[.split.pieces[].label] | join(",")' "$WORK/flk.json")" "第 1–4 段,第 5 段"
-check "醒来一次：第 1 批拆好存下；第 5 段那批限流、这一分钟不连着试；任务还在拆题中" \
-  "$(stats | jq -r '.splitCalls')/$(jq -r '"\(.job.status)/\(.split.done)/\(.split.pieces[1].status)/\(.split.pieces[1].error | test("限流.*第 1 次"))"' "$WORK/flk.json")" "2/拆题中/1/待拆/true"
+check "醒来一次：第 1 批拆好存下；第 5 段那批服务商报错（500 不当场重发）、这一分钟不连着试；任务还在拆题中" \
+  "$(stats | jq -r '.splitCalls')/$(jq -r '"\(.job.status)/\(.split.done)/\(.split.pieces[1].status)/\(.split.pieces[1].error | test("HTTP 500.*第 1 次"))"' "$WORK/flk.json")" "2/拆题中/1/待拆/true"
 tick; tick
 A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
-check "又醒来两次还是限流：这批试满 3 次记失败，拆好的第 1 批还留着（没再调用）" \
+check "又醒来两次还是报错：这批试满 3 次记失败，拆好的第 1 批还留着（没再调用）" \
   "$(stats | jq -r '"\(.splitCalls)/\([.splitLog[] | select(.pages[0] == 1)] | length)"')/$(jq -r '"\(.job.status)/\(.split.done)/\(.split.failed)/\(.split.pieces[0].status)"' "$WORK/flk.json")" "4/1/失败/1/1/已拆"
 check "失败原因说清哪一批、为什么、拆好的留着、重拆只拆没拆成的" \
-  "$(jq -r '.job.error | (test("第 5 段") and test("限流") and test("另外 1 批已经拆好") and test("只重拆没拆成"))' "$WORK/flk.json")" "true"
+  "$(jq -r '.job.error | (test("第 5 段") and test("HTTP 500") and test("另外 1 批已经拆好") and test("只重拆没拆成"))' "$WORK/flk.json")" "true"
 check "拆好的那批结果在库里（第 1–4 段的 12 道题）" \
   "$(one "SELECT json_array_length(json_extract(result_json, '\$.sections[0].questions')) FROM import_split_chunks WHERE job_id = '$FLK' AND status = '已拆';")" "12"
 curl -s -o /dev/null "$STUB/stats?reset=1"
@@ -363,7 +364,7 @@ A "$BASE/admin/import/jobs/$FLK" > "$WORK/flk.json"
 check "重拆只调了 1 次、只拆第 5 段，而且看得到第 4 段的结尾；进待核对" \
   "$(stats | jq -r '"\(.splitCalls)/\(.splitLog | map(.pages | join("+")) | join(","))/\(.splitLog[0].sawTail)"')/$(jq -r '.job.status' "$WORK/flk.json")" "1/5/true/待核对"
 check "草稿里第 1–15 题一道不少、不重、按页序" "$(jq -r '[.draft.sections[].questions[].no] | map(tostring) | join(",")' "$WORK/flk.json")" "$(seq -s, 1 15)"
-check "花费：失败的调用也算进任务（限流那几次没有用量，算 0）" "$(one "SELECT cost_yuan > 0 FROM import_jobs WHERE job_id = '$FLK';")" "1"
+check "花费：失败的调用也算进任务（报错那几次没有用量，算 0）" "$(one "SELECT cost_yuan > 0 FROM import_jobs WHERE job_id = '$FLK';")" "1"
 A -X POST "$BASE/admin/import/jobs/$FLK/abandon" >/dev/null
 
 # 服务商偶尔出一次错：下一分钟自己再试，成功就进待核对，人不用管
@@ -419,6 +420,89 @@ exec_sql "UPDATE import_split_chunks SET updated_at = datetime('now', '-20 minut
 tick
 check "批卡在拆题中 20 分钟：放回去重拆 → 待核对" "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$ORP';")" "2/待核对"
 A -X POST "$BASE/admin/import/jobs/$ORP/abandon" >/dev/null
+
+echo "== 限流（429）：当场等两回、还不行就往后排，不算重试次数；这次醒来不再领新的批；限流过的没拆好时一次只拆 1 批（2026-12）=="
+in_range() { if [ -n "$1" ] && [ "$1" -ge "$2" ] 2>/dev/null && [ "$1" -le "$3" ]; then echo yes; else echo "no:$1"; fi; }
+waitsec() { one "SELECT CAST(ROUND((julianday(next_try_at) - julianday('now')) * 86400) AS INTEGER) FROM import_split_chunks WHERE job_id = '$1' AND page_from = $2;"; }
+BSY=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"限流"}' | jq -r '.id')
+for k in 1 2 3 4; do put_raw "$BSY" "$k" "$(qs $(( (k - 1) * 3 + 1 )) 3)" >/dev/null; done
+put_raw "$BSY" 5 "$(qs 13 3)
+STUBSPLITFLAKY" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$BSY/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=429"
+tick
+A "$BASE/admin/import/jobs/$BSY" > "$WORK/bsy.json"
+check "第 5 段那批：当场等两回再发（一共 3 次）都被限流；第 1 批照常拆好" \
+  "$(stats | jq -r '"\(.splitCalls)/\(.flakyLeft)/\([.splitLog[] | select(.pages[0] == 5)] | length)"')/$(jq -r '.split.done' "$WORK/bsy.json")" "4/0/3/1"
+check "限流的批放回待拆：不算重试次数（attempts 0）、记 1 回限流、原因说限流和几分钟后再试；页面上标着在等" \
+  "$(one "SELECT status || '/' || attempts || '/' || rate_hits FROM import_split_chunks WHERE job_id = '$BSY' AND page_from = 5;")/$(jq -r '"\(.split.pieces[1].busy)/\(.split.pieces[1].error | test("限流.*1 分钟后再试（第 1 回）"))"' "$WORK/bsy.json")" "待拆/0/1/true/true"
+check "下一次最早 1 分钟后（50–70 秒）" "$(in_range "$(waitsec "$BSY" 5)" 50 70)" "yes"
+tick
+check "1 分钟没到：醒来也不领它（不调用），任务还在拆题中" \
+  "$(stats | jq -r '.splitCalls')/$(one "SELECT status FROM import_jobs WHERE job_id = '$BSY';")" "4/拆题中"
+exec_sql "UPDATE import_split_chunks SET next_try_at = datetime('now', '-1 seconds') WHERE job_id = '$BSY' AND page_from = 5;"
+tick
+A "$BASE/admin/import/jobs/$BSY" > "$WORK/bsy.json"
+check "到点了再拆：成功 → 待核对，15 道题一道不少" \
+  "$(stats | jq -r '.splitCalls')/$(jq -r '"\(.job.status)/\([.draft.sections[].questions[]] | length)"' "$WORK/bsy.json")" "5/待核对/15"
+A -X POST "$BASE/admin/import/jobs/$BSY/abandon" >/dev/null
+
+# 一轮里有批被限流：这一轮拆完就停，不再领新的批（再领也是被拒，白占它的等待次数）
+STP=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"限流停领"}' | jq -r '.id')
+put_raw "$STP" 1 "$(qs 1 1)
+STUBSPLITFLAKY" 12 >/dev/null
+for k in $(seq 2 12); do put_raw "$STP" "$k" "$(qs "$k" 1)" 12 >/dev/null; done
+A -X POST "$BASE/admin/import/jobs/$STP/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=429"
+tick
+check "（前提）12 段分 3 批" "$(A "$BASE/admin/import/jobs/$STP" | jq -r '[.split.pieces[].label] | join(",")')" "第 1–4 段,第 5–8 段,第 9–12 段"
+check "第一轮 2 批一起拆：第 1 批被限流（发了 3 次）、第 2 批拆好；这一轮完就停，第 3 批这次没领" \
+  "$(stats | jq -r '"\(.splitCalls)/\([.splitLog[] | select(.pages[0] == 9)] | length)"')/$(one "SELECT group_concat(s, ',') FROM (SELECT status || ':' || attempts || ':' || rate_hits AS s FROM import_split_chunks WHERE job_id = '$STP' ORDER BY page_from);")" \
+  "4/0/待拆:0:1,已拆:1:0,待拆:0:0"
+A -X POST "$BASE/admin/import/jobs/$STP/abandon" >/dev/null
+
+# 限流过、还没拆好的批在：一次只拆 1 批（服务商那边还紧）；没有就 2 批一起
+CON=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"并发"}' | jq -r '.id')
+for k in $(seq 1 12); do put_raw "$CON" "$k" "$(qs "$k" 1)" 12 >/dev/null; done
+A -X POST "$BASE/admin/import/jobs/$CON/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?splitDelay=300"
+tick
+check "平常：同时在拆的最多 2 批，3 批一次醒来拆完" \
+  "$(stats | jq -r '"\(.splitMaxInflight)/\(.splitCalls)"')/$(one "SELECT status FROM import_jobs WHERE job_id = '$CON';")" "2/3/待核对"
+exec_sql "UPDATE import_jobs SET status = '拆题中', draft_json = NULL WHERE job_id = '$CON'; UPDATE import_split_chunks SET status = '待拆', result_json = NULL, rate_hits = CASE WHEN page_from = 9 THEN 1 ELSE 0 END WHERE job_id = '$CON';"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?splitDelay=300"
+tick
+check "有一批限流过、还没拆好：一次只拆 1 批，照样一批一批拆完" \
+  "$(stats | jq -r '"\(.splitMaxInflight)/\(.splitCalls)"')/$(one "SELECT status FROM import_jobs WHERE job_id = '$CON';")" "1/3/待核对"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+A -X POST "$BASE/admin/import/jobs/$CON/abandon" >/dev/null
+
+# 服务商说要等很久（Retry-After 超过 30 秒）：当场不等，按它往后排；被拒满 6 回记失败；重新拆题从头算
+RA=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"等很久"}' | jq -r '.id')
+put_raw "$RA" 1 "$(qs 1 3)
+STUBSPLITFLAKY" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$RA/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=1&flakyStatus=429&flakyRetryAfter=200"
+tick
+check "Retry-After: 200：只发 1 次（不当场等）、按它往后排（190–210 秒）、原因说 4 分钟后再试" \
+  "$(stats | jq -r '.splitCalls')/$(in_range "$(waitsec "$RA" 1)" 190 210)/$(one "SELECT error LIKE '%4 分钟后再试%' FROM import_split_chunks WHERE job_id = '$RA';")" "1/yes/1"
+exec_sql "UPDATE import_split_chunks SET rate_hits = 5, next_try_at = datetime('now', '-1 seconds') WHERE job_id = '$RA';"
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?flaky=3&flakyStatus=429"
+tick
+A "$BASE/admin/import/jobs/$RA" > "$WORK/ra.json"
+check "第 6 回还被限流：这批记失败（重试次数还是 0），任务失败，原因说限流、等了 6 回" \
+  "$(one "SELECT status || '/' || attempts || '/' || rate_hits FROM import_split_chunks WHERE job_id = '$RA';")/$(jq -r '"\(.job.status)/\(.job.error | (test("限流") and test("等了 6 回")))"' "$WORK/ra.json")" "失败/0/6/失败/true"
+check "重新拆题：限流的回数、等待清零" \
+  "$(code -X POST "$BASE/admin/import/jobs/$RA/resplit" -H "Authorization: Bearer $ADMIN")/$(one "SELECT status || '/' || rate_hits || '/' || IFNULL(next_try_at, '空') FROM import_split_chunks WHERE job_id = '$RA';")" "200/待拆/0/空"
+tick
+check "重拆成功 → 待核对" "$(one "SELECT status FROM import_jobs WHERE job_id = '$RA';")" "待核对"
+A -X POST "$BASE/admin/import/jobs/$RA/abandon" >/dev/null
 
 echo
 echo "== 小结: $PASS 通过, $FAIL 失败 =="

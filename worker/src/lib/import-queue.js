@@ -12,7 +12,7 @@
 import { chat, costOf, mapLimit, resolveSettings } from './ai.js';
 import { pageQuickIssues, altDiffs } from './import-checks.js';
 import { assignIds, chunkPages, piecePages, textBefore, halvePiece, splitPiece, splitFailure, assembleSplit,
-  SPLIT_MAX_ATTEMPTS } from './import-split.js';
+  SPLIT_MAX_ATTEMPTS, SPLIT_MAX_BUSY, busyBackoffSec } from './import-split.js';
 
 export const IMPORT_LIMITS = {
   maxPages: 50,          // 一次导入最多 50 页（用户 2026-11-10 定）
@@ -25,7 +25,9 @@ export const IMPORT_LIMITS = {
 };
 
 export const SPLIT_LIMITS = {
-  concurrency: 3,          // 所有任务加起来同时在拆的批（服务商按每分钟 token 数限流）
+  // 所有任务加起来同时在拆的批。服务商按每分钟的请求数、token 数限流，一批要写好几千 token：
+  // 以前 3 批一起拆，线上常被限流（2026-12）。限流过的批还没拆好时只拆 1 批（busyNow），等它过了再回到 2
+  concurrency: 2,
   // 一次醒来最多领几批：免费计划一次醒来的子请求有上限（50），一批要领 1 次、调 AI 1 次、记账 1 次、存结果 1 次，
   // 加上分批、收尾那几次查询，6 批大约 45 次。多的下一分钟接着拆（拆好的都存着）
   perTick: 6,
@@ -197,23 +199,37 @@ async function splitContext(env, jobId, cache) {
 
 /**
  * 领一批（一条语句：挑、判上限、改状态一起做，两次醒来撞在一起也不会领到同一批）：
- * 全局在拆的不超过 SPLIT_LIMITS.concurrency；skip 里是这次醒来刚失败过的（下一分钟再试，不当场连着试）。
+ * 全局在拆的不超过 limit（平常 SPLIT_LIMITS.concurrency，限流过的没拆好时 1）；skip 里是这次醒来刚失败过的
+ *（下一分钟再试，不当场连着试）；限流的批 next_try_at 没到不领。
  */
-function claimPiece(db, skip) {
+function claimPiece(db, skip, limit) {
   return db.prepare(
     `UPDATE import_split_chunks SET status = '拆题中', updated_at = datetime('now')
       WHERE rowid = (SELECT c.rowid FROM import_split_chunks c JOIN import_jobs j ON j.job_id = c.job_id
                       WHERE c.status = '待拆' AND j.status = '拆题中'
+                        AND (c.next_try_at IS NULL OR c.next_try_at <= datetime('now'))
                         AND c.job_id || '|' || c.page_from || '|' || c.off_from NOT IN (SELECT value FROM json_each(?))
                       ORDER BY j.created_at, c.page_from, c.off_from LIMIT 1)
         AND status = '待拆'
         AND (SELECT COUNT(*) FROM import_split_chunks c JOIN import_jobs j ON j.job_id = c.job_id
               WHERE c.status = '拆题中' AND j.status = '拆题中') < ?
       RETURNING *`
-  ).bind(JSON.stringify([...skip]), SPLIT_LIMITS.concurrency).first();
+  ).bind(JSON.stringify([...skip]), limit).first();
 }
 
-/** 拆一批、存下结果；没拆成的：太长的切两半、别的下一分钟再试、试到上限记失败。 */
+/** 有被限流过、还没拆好的批：服务商那边还紧，这次醒来只拆 1 批 */
+async function busyNow(db) {
+  const r = await db.prepare(
+    `SELECT 1 AS x FROM import_split_chunks c JOIN import_jobs j ON j.job_id = c.job_id
+      WHERE c.rate_hits > 0 AND c.status IN ('待拆', '拆题中') AND j.status = '拆题中' LIMIT 1`
+  ).first();
+  return Boolean(r);
+}
+
+/**
+ * 拆一批、存下结果；没拆成的：太长的切两半、限流的往后排（不算次数）、别的下一分钟再试、试到上限记失败。
+ * 返回 { busy }：这批被服务商限流了，这次醒来别再领新的批。
+ */
 async function runPiece(env, row, settings, cache, skip) {
   const db = env.DB;
   const ctx = await splitContext(env, row.job_id, cache);
@@ -233,7 +249,7 @@ async function runPiece(env, row, settings, cache, skip) {
       ).bind(JSON.stringify({ sections: r.sections, answerKey: r.answerKey, continuation: r.continuation }), r.cost, ...where),
       addCost(r.cost),
     ]);
-    return;
+    return { busy: false };
   } catch (e) {
     const f = splitFailure(e);
     const attempts = Number(row.attempts || 0) + 1;
@@ -243,15 +259,31 @@ async function runPiece(env, row, settings, cache, skip) {
       const note = `${f.reason}，切成两半再拆`;
       await db.batch([
         db.prepare(
-          `UPDATE import_split_chunks SET pages_json = ?, off_to = ?, status = '待拆', attempts = 0, error = ?, cost_yuan = cost_yuan + ?,
-                  updated_at = datetime('now') WHERE job_id = ? AND page_from = ? AND off_from = ? AND status = '拆题中'`
+          `UPDATE import_split_chunks SET pages_json = ?, off_to = ?, status = '待拆', attempts = 0, next_try_at = NULL, error = ?,
+                  cost_yuan = cost_yuan + ?, updated_at = datetime('now') WHERE job_id = ? AND page_from = ? AND off_from = ? AND status = '拆题中'`
         ).bind(JSON.stringify(halves[0].pages), halves[0].offTo, note, e.cost || 0, ...where),
         db.prepare(
           `INSERT INTO import_split_chunks (job_id, page_from, off_from, off_to, pages_json, status, error) VALUES (?, ?, ?, ?, ?, '待拆', ?)`
         ).bind(row.job_id, halves[1].pages[0], halves[1].offFrom, halves[1].offTo, JSON.stringify(halves[1].pages), note),
         addCost(e.cost),
       ]);
-      return;
+      return { busy: false };
+    }
+    if (f.busy) {
+      // 限流、过载：不算重试次数，按 1、2、4…分钟往后排；被拒满 SPLIT_MAX_BUSY 次才记失败
+      const hits = Number(row.rate_hits || 0) + 1;
+      const giveUp = hits >= SPLIT_MAX_BUSY;
+      const waitSec = busyBackoffSec(hits, e.retryAfterMs);
+      skip.add(keyOf(row));
+      const note = giveUp ? `${f.reason}，等了 ${hits} 回还是不行` : `${f.reason}，${Math.ceil(waitSec / 60)} 分钟后再试（第 ${hits} 回）`;
+      await db.batch([
+        db.prepare(
+          `UPDATE import_split_chunks SET status = ?, rate_hits = ?, next_try_at = datetime('now', ?), error = ?, cost_yuan = cost_yuan + ?,
+                  updated_at = datetime('now') WHERE job_id = ? AND page_from = ? AND off_from = ? AND status = '拆题中'`
+        ).bind(giveUp ? '失败' : '待拆', hits, `+${waitSec} seconds`, note, e.cost || 0, ...where),
+        addCost(e.cost),
+      ]);
+      return { busy: true };
     }
     const giveUp = attempts >= SPLIT_MAX_ATTEMPTS;
     if (!giveUp) skip.add(keyOf(row));
@@ -262,6 +294,7 @@ async function runPiece(env, row, settings, cache, skip) {
       ).bind(giveUp ? '失败' : '待拆', attempts, `${f.reason}（第 ${attempts} 次）`, e.cost || 0, ...where),
       addCost(e.cost),
     ]);
+    return { busy: false };
   }
 }
 
@@ -352,20 +385,27 @@ async function splitTick(env, done) {
         await failJob(db, job_id, '「文字解析 AI」和「图片解析 AI」都没配，拆不了题。到 AI 配置页配好后点「重新拆题」');
       }
     } else {
-      // 一轮一轮来：一轮领到并发上限那么多批、一起拆，拆完再领下一轮（切出来的两半下一轮就能领到）
+      // 一轮一轮来：一轮领到并发上限那么多批、一起拆，拆完再领下一轮（切出来的两半下一轮就能领到）。
+      // 这一轮里有批被限流了：这次醒来不再领新的批（再领也是被拒，白占它的等待次数）
       const skip = new Set();
       const started = Date.now();
+      const limit = (await busyNow(db)) ? 1 : SPLIT_LIMITS.concurrency;
       let claimed = 0;
-      while (claimed < SPLIT_LIMITS.perTick && Date.now() - started < SPLIT_LIMITS.budgetMs) {
+      let busy = false;
+      while (!busy && claimed < SPLIT_LIMITS.perTick && Date.now() - started < SPLIT_LIMITS.budgetMs) {
         const round = [];
-        while (round.length < SPLIT_LIMITS.concurrency && claimed < SPLIT_LIMITS.perTick) {
-          const row = await claimPiece(db, skip);
+        while (round.length < limit && claimed < SPLIT_LIMITS.perTick) {
+          const row = await claimPiece(db, skip, limit);
           if (!row) break;
           round.push(row);
           claimed++;
         }
         if (!round.length) break;
-        await Promise.all(round.map(async (row) => { await runPiece(env, row, settings, cache, skip); done.splitCalls++; }));
+        await Promise.all(round.map(async (row) => {
+          const r = await runPiece(env, row, settings, cache, skip);
+          if (r?.busy) busy = true;
+          done.splitCalls++;
+        }));
       }
     }
   }
