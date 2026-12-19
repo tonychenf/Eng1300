@@ -18,6 +18,8 @@
 //   题后印着的（「答案：B」、题干括号里已经填好的）写进这道题的 answer，解析写进 explanation；
 //   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
 //   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
+//   手写改过的（黑笔写 B、红笔改成 A，识别时写成「【手写：B→A（红笔改）】」）取改后的 A 比，
+//   改之前的记在 handwrittenFrom 给人看（2026-12，用户拍的英语题书第 177 题）。
 import { AI_BUSY_STATUS, chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
 import { fillOptionsFromSource } from './import-options.js';
@@ -133,7 +135,9 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
       + '整段照抄进 answer、保留换行，不要拆成题，也不要混进题干。',
     '- 参考答案里常有自己的分点和小标题（「一、」「1.」「（1）」「①」），它们是答案的一部分，不是新的题。'
       + '判断是不是下一题：题号接着上一题往下数（上一题是 3，下一题就是 4），而且是在提问或提要求（「简述……」「……有哪些？」「请论述……」）。',
-    '- 题目旁边有手写的答案（不是印的）写进 handwrittenAnswer，没有写 null；印的答案写 answer，不写这里。',
+    '- 题目旁边、空格里、括号里手写的答案（不是印的；识别出的文字里标成【手写：…】）写进 handwrittenAnswer，没有写 null；'
+      + '写了又改过的（「【手写：B→A（红笔改）】」）照原样写「B→A」。手写的永远不写进 answer：answer 只写印在资料上的答案。',
+    '- 【批注：…】是做题人写的笔记（生词意思之类），不是题目、不是答案，题干、选项里都不要带上它。',
     '- 资料里集中列出的答案（章末、文末的「参考答案」「答案」部分、答案表）不要拆成题，逐题写进顶层的 answerKey：'
       + 'section 写它对应的大题名称（看不出就写 null），no 写题号，answer 写答案，explanation 写解析（没有写 null），'
       + 'pageNo 写这张答案表在哪一页或哪一段；'
@@ -159,6 +163,31 @@ const textOrNull = (v) => {
   const t = String(v).trim();
   return t && !/^(?:…+|\.{3,}|null|无|没有|none|n\/a)$/i.test(t) ? t : null;
 };
+
+// 识别时手写的字标成【手写：…】、批注标成【批注：…】（IMPORT_OCR_PROMPT）。模型拆题时常把它们原样抄进题干、选项、答案：
+// 去掉。题干、答案里标着的手写（写在空格、括号、题号旁的答案），模型没写 handwrittenAnswer 时就拿它当手写答案
+const MARK = /[ \t]*【\s*(手写|批注)\s*[:：]?\s*([^】\n]*)】/g;
+export function stripMarks(text) {
+  if (typeof text !== 'string') return { text, hands: [] };
+  const hands = [];
+  const out = text.replace(MARK, (_, kind, body) => {
+    if (kind === '手写' && body.trim()) hands.push(body.trim());
+    return '';
+  });
+  return { text: out, hands };
+}
+
+/**
+ * 手写答案写了又改的（「B→A（红笔改）」「B -> A」）：箭头连着的是先后，取最后改成的那个去比；
+ * 改之前的另外记下来给人看。末尾括号里的颜色、说明去掉。没改过的原样
+ * @returns { answer, from }（from：改之前写的，没改过是 null）
+ */
+export function finalHandwriting(raw) {
+  const s = String(raw ?? '').replace(/\s*[（(][^（()）]*[)）]\s*$/, '').trim();
+  const parts = s.split(/\s*(?:→|->|=>|⟶|➔|➝)\s*/).map((x) => x.trim()).filter(Boolean);
+  if (!parts.length) return { answer: null, from: null };
+  return { answer: parts[parts.length - 1], from: parts.length > 1 ? parts.slice(0, -1).join('→') : null };
+}
 
 // 题型比对：全半角、空白、括号、大小写、末尾的"题"都不算
 const typeKey = (x) => String(x ?? '').normalize('NFKC').toLowerCase().replace(/[\s()（）]/g, '').replace(/题$/, '');
@@ -267,10 +296,17 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
       const doubts = [];
       const opt = normalizeOptions(q.options);
       if (opt.bad) doubts.push('选项没读出来（模型给的格式不对），请对照原文补上');
+      // 选项里抄进来的手写、批注去掉（「A. lose heart 【批注：失去信心】」）
+      if (opt.options) opt.options = opt.options.map((o) => stripMarks(o).text.trim());
       const type = resolveQuestionType(q.questionType, Boolean(opt.options), typeList);
       if (!type) throw bad('split_bad_type', `${where}的题型 ${JSON.stringify(q.questionType)} 不在本学科的题型里（本学科没有配题型）`);
       if (type.doubt) doubts.push(type.doubt);
-      const stem = typeof q.stem === 'string' ? q.stem : '';
+      const stemMarks = stripMarks(typeof q.stem === 'string' ? q.stem : '');
+      const stem = stemMarks.text;
+      // 印的答案里混进了手写：手写的不当资料答案（资料答案出答案时为准，手写的可能是错的）
+      const ansMarks = stripMarks(textOrNull(q.answer));
+      const hand = finalHandwriting(
+        (typeof q.handwrittenAnswer === 'string' && q.handwrittenAnswer.trim()) || [...stemMarks.hands, ...ansMarks.hands].pop() || null);
       let pageNo = Number(q.pageNo);
       if (!pageNos.includes(pageNo)) {
         const found = pageNos.length === 1 ? pageNos : locate(stem);
@@ -287,9 +323,10 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
         questionType: type.code,
         stem,
         options: opt.options,
-        answer: textOrNull(q.answer),
-        explanation: textOrNull(q.explanation),
-        handwrittenAnswer: typeof q.handwrittenAnswer === 'string' && q.handwrittenAnswer.trim() ? q.handwrittenAnswer.trim() : null,
+        answer: textOrNull(ansMarks.text),
+        explanation: textOrNull(stripMarks(textOrNull(q.explanation)).text),
+        handwrittenAnswer: hand.answer,
+        handwrittenFrom: hand.from,
         pageNo,
         doubt: [...own, ...doubts].join('；') || null,
       });
@@ -297,7 +334,7 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
     out.push({
       type: String(s.type || '').trim() || '未分类',
       title: typeof s.title === 'string' ? s.title.trim() : '',
-      passage: typeof s.passage === 'string' && s.passage.trim() ? s.passage : null,
+      passage: textOrNull(stripMarks(typeof s.passage === 'string' ? s.passage : null).text) ? stripMarks(s.passage).text : null,
       printedCount: Number.isInteger(Number(s.printedCount)) && s.printedCount !== null && s.printedCount !== '' ? Number(s.printedCount) : null,
       continues: s.continues === true,
       questions: qs,

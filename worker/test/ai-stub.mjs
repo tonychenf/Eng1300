@@ -205,8 +205,6 @@ function stubSplit(prompt) {
   for (const [, pageNo, text] of blocks) {
     inKey = false;   // 答案表只管它所在的那一页 / 段
     for (const ln of text.split('\n')) {
-      const hw = ln.match(/^【手写】(\d+)=(\S+)$/);
-      if (hw) { const t = questions.find((x) => x.no === Number(hw[1])); if (t) t.handwrittenAnswer = hw[2]; continue; }
       if (/^【工作表/.test(ln)) continue;
       if (/^参考答案/.test(ln.trim())) { inKey = true; continue; }
       if (inKey) {
@@ -237,8 +235,11 @@ function stubSplit(prompt) {
       const m = ln.match(/^(\d+)\.\s+(.*)$/);
       if (m) {
         const pic = m[2].includes('[图]');
+        // 题号行末尾识别时标的【手写：…】：照抄进 handwrittenAnswer（改过的「B→A（红笔改）」也原样抄），
+        // 题干里也不去掉——照一个偷懒的模型，由 Worker 收拾（validateSplit）
+        const hw = m[2].match(/【手写：([^】]*)】/);
         questions.push({ no: Number(m[1]), questionType: 'single_choice', stem: m[2].replace(/\s*\[图\]/g, ''), options: [], answer: null, explanation: null,
-          handwrittenAnswer: null, pageNo: Number(pageNo), doubt: pic ? '要看图' : null });
+          handwrittenAnswer: hw ? hw[1] : null, pageNo: Number(pageNo), doubt: pic ? '要看图' : null });
         continue;
       }
       const q = questions[questions.length - 1];
@@ -292,7 +293,9 @@ const server = http.createServer((req, res) => {
       //   STUBPAGE:<转写稿页码>:<改掉的小写字母数>[:garble][:bad]
       //     garble → 第一遍在第 2 行插一个 □（体检命中、会再识别一遍；第二遍不插，两次不一致）
       //     bad    → 识别出的文字里带 STUBSPLITBAD，拆题那一步回一个形状不对的结果
-      //     hand<题号><答案> → 页末加一行"【手写】题号=答案"，拆题时记成那道题的 handwrittenAnswer
+      //     hand<题号><答案>[to<改成的>] → 那道题的题号行末尾加「【手写：答案】」（改过的「【手写：B→A（红笔改）】」），
+      //                    照识别提示词的写法；拆题时原样抄进 handwrittenAnswer
+      //     note<题号>     → 那道题选项 A 后面加「【批注：生词意思】」（做题人的笔记），拆题时照抄进选项
       //   STUBFAIL → 这一页识别失败（500）
       const img = (b.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content : []))
         .find((x) => x.type === 'image_url')?.image_url?.url;
@@ -336,7 +339,16 @@ const server = http.createServer((req, res) => {
       if (flags.includes('garble') && !importImg.alt) lines[1] = `□${lines[1]}`;
       if (flags.includes('bad')) lines.push('STUBSPLITBAD');
       // hand<题号><答案>：书上这道题旁边有手写答案（第三期 D：拆题时读出来，出完 AI 答案后拿去比）
-      for (const f of flags) { const h = f.match(/^hand(\d+)([A-Z]+)$/); if (h) lines.push(`【手写】${h[1]}=${h[2]}`); }
+      for (const f of flags) {
+        const h = f.match(/^hand(\d+)([A-Z]+)(?:to([A-Z]+))?$/);
+        const n = f.match(/^note(\d+)$/);
+        const at = (no) => lines.findIndex((l) => l.startsWith(`${no}. `));
+        if (h) {
+          const mark = h[3] ? `【手写：${h[2]}→${h[3]}（红笔改）】` : `【手写：${h[2]}】`;
+          if (at(h[1]) >= 0) lines[at(h[1])] += `  ${mark}`; else lines.push(mark);
+        }
+        if (n && at(n[1]) >= 0) lines[at(n[1]) + 1] = lines[at(n[1]) + 1].replace(/^(A\)\s*.+?)(\s{2,}B\))/, '$1 【批注：生词意思】$2');
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: `【页码】${page}\n${lines.join('\n')}` } }],
         usage: { prompt_tokens: 1000, completion_tokens: 500 } }));

@@ -136,6 +136,69 @@ console.log('== 公共英语转写稿（真资料）：选项全去掉，再从�
   check(`转写稿 ${total} 道四选一，找回的选项和原文一样（不一样的：${bad.join(',') || '无'}）`, same === total && total >= 20, true);
 }
 
+console.log('== 选项不按 A、B、C、D 往下排（用户拍的英语题书第 173 页）：两栏竖排、错位、夹着手写和批注 ==');
+{
+  const at0 = (t) => optionsAfter(t, 0);
+  // 178：左栏 A、B，右栏 C、D，一行一行读出来是 A C / B D
+  check('两栏竖排（A C / B D）按字母排回去', at0([
+    '178. ____, her only purpose in saying all that is to help you help yourself.',
+    'A) To believe it or not to      C) To believe it or not',
+    'B) Believe it or not      D) Believe it or not to',
+  ].join('\n')), ['A. To believe it or not to', 'B. Believe it or not', 'C. To believe it or not', 'D. Believe it or not to']);
+  // 182：C 印在 A 上面一行
+  check('C 在 A 上面一行（C / A D / B）', at0([
+    '182. The restless young patient relaxed after being told there was ____ with him.',
+    '                        C) nothing seriously wrong',
+    'A) nothing wrong seriously      D) seriously wrong nothing',
+    'B) seriously nothing wrong',
+  ].join('\n')), ['A. nothing wrong seriously', 'B. seriously nothing wrong', 'C. nothing seriously wrong', 'D. seriously wrong nothing']);
+  check('三行两栏六个选项（A D / B E / C F）', at0('1. 题（ ）\nA) 甲  D) 丁\nB) 乙  E) 戊\nC) 丙  F) 己'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁', 'E. 戊', 'F. 己']);
+  // 识别时手写标成【手写：…】、批注标成【批注：…】（IMPORT_OCR_PROMPT）：不是选项的字
+  check('选项后面的批注、行尾的手写答案不进选项', at0([
+    '177. We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】',
+    'A) lose heart 【批注：失去信心】  B) lose our heart',
+    'C) lose our hearts  D) lose hearts  【手写：A】',
+  ].join('\n')), ['A. lose heart', 'B. lose our heart', 'C. lose our hearts', 'D. lose hearts']);
+  check('手写单独占一行、夹在两行选项中间：不算夹着别的字', at0('1. 题（ ）\nA. 甲  B. 乙\n【手写：B】\nC. 丙  D. 丁'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
+  check('选项文字里有像标号的「Vitamin C:」：不切开', at0('1. Which one?\nA. Vitamin C: ascorbic acid  B. Vitamin D\nC. Vitamin E  D. Vitamin K'),
+    ['A. Vitamin C: ascorbic acid', 'B. Vitamin D', 'C. Vitamin E', 'D. Vitamin K']);
+  check('题干里提到「(C)」、选项挤在一行：还是原文那四个', at0('1. 下面 (C) 指的是什么（ ）\nA. 甲  B. 乙  C. 丙  D. 丁'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
+  check('两栏竖排后面跟着一行别的「F) …」：前面四个照样认', at0('1. 题（ ）\nA) 甲  C) 丙\nB) 乙  D) 丁\nF) 页边上拍进来的别的字'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
+  check('两栏竖排、下一题的题号行被漏掉了：读这一题的，不读成下一题的', at0('1. 题（ ）\nA) 甲  C) 丙\nB) 乙  D) 丁\nA) 子  C) 寅\nB) 丑  D) 卯'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
+  check('下一题的题号行被漏掉了：不把下一题的选项接上来', at0('1. 题（ ）\nA) 甲  B) 乙\nC) 丙  D) 丁\nA) 子  B) 丑\nC) 寅  D) 卯'),
+    ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
+
+  // 整页：转写稿第 173 页改成照片上的排法（178 两栏竖排、182 错位、169 的选项和题干隔一个空行、
+  // 手写的原答案和红笔改的、批注照新的识别提示词标出来），选项全去掉再找回。期望是转写稿原来的选项
+  const t = TRUTH_PAGES.find((p) => p.page === 173);
+  const photo = t.text
+    .replace('169. When the meeting began, the Party secretary spoke ____.\n', '169. When the meeting began, the Party secretary spoke ____. 【手写：A→D（红笔改）】\n\n')
+    .replace('177. We never ____ when we meet with difficulties in our work.', '177. We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】')
+    .replace('A) lose heart  B) lose our heart', 'A) lose heart 【批注：失去信心】  B) lose our heart')
+    .replace('A) To believe it or not to  B) Believe it or not\nC) To believe it or not  D) Believe it or not to',
+      'A) To believe it or not to      C) To believe it or not\nB) Believe it or not      D) Believe it or not to   【手写：B】')
+    .replace('A) nothing wrong seriously  B) seriously nothing wrong\nC) nothing seriously wrong  D) seriously wrong nothing',
+      '                        C) nothing seriously wrong\nA) nothing wrong seriously      D) seriously wrong nothing\nB) seriously nothing wrong      【手写：C】');
+  check('改出来的照片排法确实和转写稿不一样（五处都改到了）', (photo.match(/【/g) || []).length === 5 && photo.includes('      C) To believe'), true);
+  const qs = [];
+  for (const block of t.text.split(/\n(?=\d+\. )/)) {
+    const [first, ...rest] = block.split('\n');
+    const m = first.match(/^(\d+)\.\s+(.*)$/);
+    if (!m) continue;
+    const want = [...rest.join('  ').matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)].map((o) => `${o[1]}. ${o[2].trim()}`);
+    qs.push({ ...q(`p173-${m[1]}`, Number(m[1]), m[2], 173), want });
+  }
+  const r = fillOptionsFromSource([{ questions: qs }], [{ pageNo: 173, text: photo }], TYPES);
+  const wrong = qs.filter((x) => JSON.stringify(x.options) !== JSON.stringify(x.want)).map((x) => x.no);
+  check(`第 173 页照片排法：${qs.length} 道全部找回、和转写稿一样（不一样的：${wrong.join(',') || '无'}）`,
+    [qs.length, r.filled.length, r.missing, wrong.length], [17, 17, 0, 0]);
+}
+
 console.log('== optionsAfter / optionsComplete 边界 ==');
 {
   check('只有 A 一个：不算', optionsAfter('题干（ ）\nA. 只有一个\n答：A', 0), null);

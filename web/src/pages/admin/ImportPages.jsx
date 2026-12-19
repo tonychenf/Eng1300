@@ -582,7 +582,11 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
             placeholder="资料上的参考答案（没有就空着，交给 AI）" onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
         </div>
       )}
-      {q.handwrittenAnswer ? <div className="tiny muted">书上手写的：{q.handwrittenAnswer}（只拿来比对，不采用）</div> : null}
+      {q.handwrittenAnswer ? (
+        <div className="tiny muted" data-testid="review-handwritten">
+          书上手写的：{q.handwrittenAnswer}{q.handwrittenFrom ? `（原来写的 ${q.handwrittenFrom}，后来改成 ${q.handwrittenAnswer}）` : ''}（只拿来比对，不采用）
+        </div>
+      ) : null}
       {expl || q.explanation ? (
         <textarea className="input" rows={2} aria-label="资料上的解析" placeholder="资料上的解析（没有就空着）" value={expl}
           onChange={(e) => setExpl(e.target.value)} data-testid="review-explanation" />

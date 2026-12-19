@@ -11,9 +11,8 @@ import { optionLetters } from './import-checks.js';
 
 const LETTERS = 'ABCDEFGH';
 const FULL = 'ＡＢＣＤＥＦＧＨ';
-// 选项标号：行首、空白或右括号后面的「A.」「A．」「A、」「A:」「A)」「(A)」「（A）」（全角字母也算）。
-// 前面是汉字、字母的不算（「维生素A.」「Type A:」不是选项）
-const labelRe = (i) => new RegExp(`(?<=^|[\\s)）])[(（]?[${LETTERS[i]}${FULL[i]}]\\s*[.．、:：)）]`, 'gmu');
+// 选项标号（下面的 LABEL）：行首、空白或右括号后面的「A.」「A．」「A、」「A:」「A)」「(A)」「（A）」（全角字母也算）。
+// 前面是汉字、字母的不算（「维生素A.」「TypeA:」不是选项）
 // 答案、解析另起一行：这道题的选项到这里为止
 const ANSWER_LINE = /^\s*(?:【\s*(?:参考)?(?:答案|解析|分析)\s*】|(?:参考答案|正确答案|答案?|解析|分析)\s*[:：])/;
 // 选项后面同一行跟着的答案（「D. 桑代克  答：D」）
@@ -66,9 +65,14 @@ export function locateStem(stem, page, from = 0) {
 }
 
 /**
- * 从 pos（题干开头）往后读这道题的选项。到下一道题、答案行、大题标题为止；每个选项不跨行；
- * 标号要按 A、B、C… 的顺序挨着出现（两个选项之间除了空白不能夹别的字）。不到两个返回 null。
- * @returns ["A. …", "B. …", …] | null
+ * 从 pos（题干开头）往后读这道题的选项。到下一道题、答案行、大题标题为止；每个选项不跨行。
+ * 选项的排法不一定是 A、B、C、D 挨着往下（2026-12，用户拍的英语题书）：
+ *   两栏竖着排的「A) …  C) …」「B) …  D) …」、C 印在 A 上面一行的，都按字母排回去。
+ * 所以两种读法都试，取读出选项最多的（一样多的取按字母找的）：
+ *   按字母找——从 A 起往后找 B、再往后找 C…（选项文字里有「Vitamin C:」这种像标号的字也不会被切开）；
+ *   按位置走——从某个标号起，把后面的标号按出现的先后收进来，字母凑成 A 起连着的一串就算（两栏、错位的排法）。
+ * 两个选项之间除了空白不能夹别的字；读不到两个返回 null。
+ * @returns ["A. …", "B. …", …]（按字母排好）| null
  */
 export function optionsAfter(text, pos) {
   // 这道题的范围：题干所在行之后，第一行题号开头 / 答案开头的行之前
@@ -84,38 +88,94 @@ export function optionsAfter(text, pos) {
       at = eol + 1;
     }
   }
-  const region = text.slice(pos, end);
-  // 题干里也可能有个像标号的「A、」（「把 A、B 两组……」）：从它起凑不齐两个选项，就换下一个 A 再试
-  const firstA = labelRe(0);
-  for (let a = firstA.exec(region); a && a.index <= MAX_GAP; a = firstA.exec(region)) {
-    const got = sequenceFrom(region, a);
-    if (got) return got;
+  // 手写的答案、批注（识别时标成【手写：…】【批注：…】）不是选项的字：换成等长的空白，位置不变
+  const region = text.slice(pos, end).replace(MARK, (m) => ' '.repeat(m.length));
+  const labels = labelsIn(region);
+  let best = null;
+  const consider = (segs) => {
+    const got = render(region, segs);
+    if (!got) return;
+    // 一样多的不换：先试的（按字母找、靠前的）优先
+    if (!best || got.length > best.length) best = got;
+  };
+  // 题干里也可能有个像标号的「A、」（「把 A、B 两组……」）：从它起读不出来，就换下一个再试
+  for (let i = 0; i < labels.length && labels[i].index <= MAX_GAP; i++) {
+    if (labels[i].letter === 'A') consider(byLetter(region, labels, i));
   }
-  return null;
+  for (let i = 0; i < labels.length && labels[i].index <= MAX_GAP; i++) consider(byPosition(region, labels, i));
+  return best;
 }
 
-/** 从这个 A 起按 B、C… 往下凑；凑不到两个、有空选项返回 null */
-function sequenceFrom(region, a) {
-  const found = [{ textStart: a.index + a[0].length }];
-  found[0].textEnd = lineEndOf(region, found[0].textStart);
-  for (let i = 1; i < LETTERS.length; i++) {
-    const re = labelRe(i);
-    re.lastIndex = found[i - 1].textStart;
-    const m = re.exec(region);
-    if (!m) break;
-    const prev = found[i - 1];
+// 识别时标出来的手写、批注（IMPORT_OCR_PROMPT），以前替身写的「【手写】2=B」也算
+const MARK = /【\s*(?:手写|批注)[^】\n]*】(?:\s*\d+\s*=\s*\S+)?/g;
+const LABEL = new RegExp(`(?<=^|[\\s)）])[(（]?([${LETTERS}${FULL}])\\s*[.．、:：)）]`, 'gmu');
+
+/** 区域里所有像选项标号的地方，按出现先后 */
+function labelsIn(region) {
+  const out = [];
+  for (const m of region.matchAll(LABEL)) {
+    const k = LETTERS.indexOf(m[1]);
+    out.push({ letter: LETTERS[k >= 0 ? k : FULL.indexOf(m[1])], index: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+
+/** 按字母找：从第 i 个标号（A）起，往后找 B，再往后找 C… */
+function byLetter(region, labels, i) {
+  const segs = [{ ...labels[i], textEnd: lineEndOf(region, labels[i].end) }];
+  let j = i;
+  for (let n = 1; n < LETTERS.length; n++) {
+    const prev = segs[segs.length - 1];
+    let k = j + 1;
+    while (k < labels.length && labels[k].letter !== LETTERS[n]) k++;
+    if (k >= labels.length) break;
+    const m = labels[k];
     // 上一个选项所在行读完、到这个标号之间只能是空白（选项不跨行；夹着别的字说明不是挨着的选项）
     if (region.slice(prev.textEnd, m.index).trim()) break;
     prev.textEnd = Math.min(m.index, prev.textEnd);
-    found.push({ textStart: m.index + m[0].length });
-    found[i].textEnd = lineEndOf(region, found[i].textStart);
+    segs.push({ ...m, textEnd: lineEndOf(region, m.end) });
+    j = k;
   }
-  if (found.length < 2) return null;
-  const out = found.map((f, i) => {
-    const body = region.slice(f.textStart, f.textEnd).replace(INLINE_ANSWER, '').trim();
-    return body ? `${LETTERS[i]}. ${body}` : null;
+  return segs;
+}
+
+/**
+ * 按位置走：从第 i 个标号起，后面的标号按先后收进来；碰到收过的字母（下一题的选项）、或者换行时两行之间夹着别的字，就到头了。
+ * 最后只留从头起、字母凑成 A 起连着的最长一段（后面跟着一行别的「F) …」不连累前面的）
+ */
+function byPosition(region, labels, i) {
+  const segs = [{ ...labels[i], textEnd: lineEndOf(region, labels[i].end) }];
+  const used = new Set([labels[i].letter]);
+  for (let k = i + 1; k < labels.length; k++) {
+    const m = labels[k];
+    const cur = segs[segs.length - 1];
+    if (used.has(m.letter)) break;
+    if (m.index < cur.textEnd) cur.textEnd = m.index;
+    else if (region.slice(cur.textEnd, m.index).trim()) break;
+    used.add(m.letter);
+    segs.push({ ...m, textEnd: lineEndOf(region, m.end) });
+  }
+  let keep = 0;
+  const seen = new Set();
+  segs.forEach((sg, n) => {
+    seen.add(sg.letter);
+    if ([...seen].every((l) => LETTERS.indexOf(l) < seen.size)) keep = n + 1;
   });
-  return out.every(Boolean) ? out : null;
+  return segs.slice(0, keep);
+}
+
+/** 几段拼成选项（按字母排好）：至少两个、A 起连着、没有空选项，不然 null */
+function render(region, segs) {
+  if (segs.length < 2) return null;
+  const sorted = [...segs].sort((a, b) => LETTERS.indexOf(a.letter) - LETTERS.indexOf(b.letter));
+  if (!sorted.every((sg, n) => sg.letter === LETTERS[n])) return null;
+  const options = [];
+  for (const sg of sorted) {
+    const body = region.slice(sg.end, sg.textEnd).replace(INLINE_ANSWER, '').trim();
+    if (!body) return null;
+    options.push(`${sg.letter}. ${body}`);
+  }
+  return options;
 }
 const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
 

@@ -3,9 +3,10 @@
 import { checkDraft, pageQuickIssues, optionLetters, blankNumbers, altDiffs } from '../src/lib/import-checks.js';
 import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, normalizeAnswers, pageHeader, splitPrompt,
   estimateSplitTokens, SPLIT_TOKENS_PER_CALL, tailOf, SPLIT_TAIL_CHARS, splitPiece, piecePages, textBefore, halvePiece, assembleSplit,
-  parseModelJSON, splitFailure, normalizeOptions, resolveQuestionType, SPLIT_MIN_PIECE_CHARS, SPLIT_TIMEOUT_MS } from '../src/lib/import-split.js';
+  parseModelJSON, splitFailure, normalizeOptions, resolveQuestionType, SPLIT_MIN_PIECE_CHARS, SPLIT_TIMEOUT_MS,
+  stripMarks, finalHandwriting } from '../src/lib/import-split.js';
 import { QUESTION_START } from '../src/import/doc-text.js';
-import { takePrintedPage } from '../src/lib/import-queue.js';
+import { takePrintedPage, IMPORT_OCR_PROMPT, IMPORT_OCR_PROMPT_ALT } from '../src/lib/import-queue.js';
 import { draftToGroupFile } from '../src/routes/admin-import-jobs.js';
 import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
 
@@ -407,6 +408,54 @@ console.log('== 后一批看得到前一批结尾，接着写的答案并回上�
   } finally {
     globalThis.fetch = realFetch;
   }
+}
+
+console.log('\n== 手写的答案、改过的、批注（2026-12，用户拍的英语题书：177 题黑笔写 B、红笔改成 A，A 旁边红笔注「失去信心」） ==');
+{
+  check('「B→A（红笔改）」：按改后的 A 比，原来的 B 另记', finalHandwriting('B→A（红笔改）'), { answer: 'A', from: 'B' });
+  check('没改过的原样', finalHandwriting('C'), { answer: 'C', from: null });
+  check('改了两回、箭头写成 ->', finalHandwriting('B -> C -> A'), { answer: 'A', from: 'B→C' });
+  check('看不出先后的不猜：原样留着（出完答案和 AI 的比不上，会排进核答案）', finalHandwriting('B / A（看不出先后）'), { answer: 'B / A', from: null });
+  check('题干末尾的手写标记去掉、手写的内容取出来',
+    stripMarks('We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】'),
+    { text: 'We never ____ when we meet with difficulties in our work.', hands: ['B→A（红笔改）'] });
+  check('选项后面的批注去掉，不当手写答案', stripMarks('lose heart 【批注：失去信心】'), { text: 'lose heart', hands: [] });
+  check('写在空格里的手写', stripMarks('nearly twice 【手写：A】 it is now.'), { text: 'nearly twice it is now.', hands: ['A'] });
+
+  const v = validateSplit({ sections: [{ type: '单项选择', passage: 'Passage text 【批注：生词】 goes on.', questions: [
+    // 模型把识别时的标记原样抄进了题干、选项，handwrittenAnswer 没写
+    { no: 177, questionType: 'single_choice', stem: 'We never ____ when we meet with difficulties.  【手写：B→A（红笔改）】',
+      options: ['A. lose heart 【批注：失去信心】', 'B. lose our heart', 'C. lose our hearts', 'D. lose hearts'], pageNo: 1 },
+    // 模型照规则写了 handwrittenAnswer「B→A」
+    { no: 169, questionType: 'single_choice', stem: 'The secretary spoke ____.', options: ['A. at first', 'B. firstly', 'C. first of all', 'D. first'],
+      handwrittenAnswer: 'A→D', pageNo: 1 },
+    // 模型把手写的写进了 answer（资料答案出答案时为准，手写的不能混进去）
+    { no: 184, questionType: 'single_choice', stem: 'Popular ____ her pupils.', options: ['A. by', 'B. at', 'C. with', 'D. for'], answer: '【手写：D→C（红笔改）】', pageNo: 1 },
+    { no: 185, questionType: 'single_choice', stem: 'The doctor who ____ the surgery.', options: ['A. managed', 'B. made', 'C. produced', 'D. performed'],
+      answer: 'D 【手写：B】', pageNo: 1 },
+    { no: 170, questionType: 'single_choice', stem: 'Nearly twice ____ it is now.', options: ['A. what', 'B. that', 'C. as', 'D. which'], pageNo: 1 },
+  ] }] }, { typeCodes: ['single_choice'], pageNos: [1] });
+  const by = Object.fromEntries(v.sections[0].questions.map((x) => [x.no, x]));
+  const pick = (x) => [x.stem, x.answer, x.handwrittenAnswer, x.handwrittenFrom];
+  check('177：题干里的标记去掉，手写答案取改后的 A、原来写 B', pick(by[177]), ['We never ____ when we meet with difficulties.', null, 'A', 'B']);
+  check('177：选项 A 后面的批注去掉', by[177].options[0], 'A. lose heart');
+  check('169：模型写的「A→D」取改后的 D', [by[169].handwrittenAnswer, by[169].handwrittenFrom], ['D', 'A']);
+  check('184：手写的不当资料答案，挪到手写答案', [by[184].answer, by[184].handwrittenAnswer, by[184].handwrittenFrom], [null, 'C', 'D']);
+  check('185：印的答案 D 留着，混进去的手写 B 挪走', [by[185].answer, by[185].handwrittenAnswer], ['D', 'B']);
+  check('170：没有手写的不动', pick(by[170]), ['Nearly twice ____ it is now.', null, null, null]);
+  check('阅读原文里的批注去掉', v.sections[0].passage, 'Passage text goes on.');
+
+  check('识别提示词：手写的标【手写：…】、改过的用 → 连起来写清怎么改的、批注标【批注：…】',
+    ['【手写：A】', '【手写：B→A（红笔改）】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT.includes(x)), true);
+  check('识别提示词：两栏排的选项一行一行写、旁边一页和背面透过来的字不写',
+    [/两栏/, /旁边一页/, /背面透过来/].every((r) => r.test(IMPORT_OCR_PROMPT)), true);
+  check('第二遍识别的提示词用同一套标记、同样不抄旁边一页和背面透过来的字（两遍比对时不因为写法不同报不一致）',
+    ['【手写：A】', '【手写：B→A（红笔改）】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT_ALT.includes(x))
+      && /旁边一页/.test(IMPORT_OCR_PROMPT_ALT) && /背面透过来/.test(IMPORT_OCR_PROMPT_ALT), true);
+  const sp = splitPrompt({ subjectName: '公共英语', types: [{ code: 'single_choice', name: '单项选择', widget: 'choice' }], sectionTypes: [],
+    chunk: [{ pageNo: 1, text: '177. We never ____.  【手写：B→A（红笔改）】\nA) lose heart  B) lose our heart' }], prev: null });
+  check('拆题提示：手写的写 handwrittenAnswer、改过的照写「B→A」、永远不写进 answer；批注不进题干选项',
+    [/【手写：…】.*handwrittenAnswer/, /「B→A」/, /手写的永远不写进 answer/, /【批注：…】.*不是答案/].every((r) => r.test(sp)), true);
 }
 
 console.log(`\n== 小结: ${pass} 通过, ${fail} 失败 ==`);
