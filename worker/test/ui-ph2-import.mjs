@@ -150,11 +150,17 @@ try {
     check(`${label}｜第 1 张（第 121 页）的题都列出来了`, await qs1.count(), TRUTH_PAGES.find((p) => p.page === 121).questions.length);
     check(`${label}｜第 1 张没有可疑处`, await shows(page.locator('[data-testid="review-clean"]')), true);
 
-    // 改一道题的题干
+    // 改一道题的题干。保存那一下网络断了一次（浏览器报 Failed to fetch）：自动重发，照样存上
+    //（2026-12，用户："有的时候保存 Failed to fetch"）
+    let dropped = 0;
+    const dropOnce = (route) => (route.request().method() === 'PATCH' && dropped < 1 ? (dropped++, route.abort('failed')) : route.continue());
+    await page.route('**/api/admin/import/jobs/*/questions/*', dropOnce);
     await qs1.first().locator('[data-testid="review-stem"]').fill('改过的题干 ____ 。');
     await qs1.first().locator('[data-testid="review-save"]').click();
     const savedNote = page.locator('[data-testid="review-question"]').first().locator('text=改过：stem');
-    check(`${label}｜改题干保存了，标出改过`, await shows(savedNote), true);
+    check(`${label}｜保存时网络断了一次：自动重发、存上了，标出改过，没有报错`,
+      `${await shows(savedNote)}/${dropped}/${await page.locator('.alert, [role="alert"]').filter({ hasText: '没成功' }).count()}`, 'true/1/0');
+    await page.unroute('**/api/admin/import/jobs/*/questions/*', dropOnce);
     check(`${label}｜改过的字还在`, await qs1.first().locator('[data-testid="review-stem"]').inputValue(), '改过的题干 ____ 。');
 
     // 只看有可疑处的页 → 第 2 张（乱码、两次识别不一致）
@@ -301,18 +307,18 @@ try {
       }
       await api(`/admin/import/jobs/${fj}/start`, 'POST', {});
       await fetch(`${STUB}/stats?reset=1`);
-      await fetch(`${STUB}/stats?flaky=3&flakyStatus=429`);
+      await fetch(`${STUB}/stats?flaky=3&flakyStatus=500`);
       await page.goto(`${BASE}/admin/import/${fj}`, { waitUntil: 'networkidle' });
       await tick(page);
       const sp = page.locator('[data-testid="split-progress"]');
       const textOf = (loc) => loc.innerText({ timeout: 3000 }).catch(() => '');
       check('PC｜拆题中：写着分几批、拆好了几批，没拆成的那批说了原因、会自动再试',
-        `${await shows(page.locator('[data-testid="split-done"]', { hasText: '1' }), 15000)}/${/分 2 批.*已拆好 1 批/.test(await textOf(sp))}/${/第 5 段：AI 服务限流.*会自动再试/.test(await textOf(sp))}`,
+        `${await shows(page.locator('[data-testid="split-done"]', { hasText: '1' }), 15000)}/${/分 2 批.*已拆好 1 批/.test(await textOf(sp))}/${/第 5 段：AI 服务报错（HTTP 500.*会自动再试/.test(await textOf(sp))}`,
         'true/true/true');
       await tick(page); await tick(page);
       const pieces = page.locator('[data-testid="split-pieces"] li');
       check('PC｜试满 3 次：任务失败，逐批列出——第 1–4 段已拆好、第 5 段没拆成（带原因）',
-        `${await shows(page.locator('[data-testid="import-status"]', { hasText: '失败' }), 15000)}/${await shows(pieces.nth(1))}/${(await pieces.evaluateAll((els) => els.map((e) => e.dataset.status))).join(',')}/${/第 5 段.*没拆成.*限流.*第 3 次/.test(await textOf(pieces.nth(1)))}/${/第 1–4 段.*已拆好/.test(await textOf(pieces.nth(0)))}`,
+        `${await shows(page.locator('[data-testid="import-status"]', { hasText: '失败' }), 15000)}/${await shows(pieces.nth(1))}/${(await pieces.evaluateAll((els) => els.map((e) => e.dataset.status))).join(',')}/${/第 5 段.*没拆成.*HTTP 500.*第 3 次/.test(await textOf(pieces.nth(1)))}/${/第 1–4 段.*已拆好/.test(await textOf(pieces.nth(0)))}`,
         'true/true/已拆,失败/true/true');
       const rs = page.locator('[data-testid="resplit"]');
       check('PC｜重拆按钮写明只拆没拆成的 1 批、点得动', `${(await textOf(rs)).trim()}/${await rs.isEnabled().catch(() => false)}`, '重新拆题（只拆没拆成的 1 批）/true');
@@ -324,6 +330,42 @@ try {
       check('PC｜只重拆了第 5 段那一批（1 次调用），拆完进逐段核对、15 道题都在',
         `${log.splitCalls}/${log.splitLog.map((c) => c.pages.join('+')).join(',')}/${await shows(review, 20000)}/${(await api(`/admin/import/jobs/${fj}`)).draft.sections.flatMap((x) => x.questions).length}`,
         '1/5/true/15');
+
+      // 保存时网络一直不通：重试几次还不行，说清"没成功、填的内容还在"，改的字留在框里（不是一句 Failed to fetch）
+      const stemBox = page.locator('[data-testid="review-question"]').first().locator('[data-testid="review-stem"]');
+      const dropAll = (route) => (route.request().method() === 'PATCH' ? route.abort('failed') : route.continue());
+      await page.route('**/api/admin/import/jobs/*/questions/*', dropAll);
+      await stemBox.fill('断网时改的题干');
+      await page.locator('[data-testid="review-question"]').first().locator('[data-testid="review-save"]').click();
+      const netErr = page.locator('text=/保存没成功：网络没连上（自动重试了 3 次还是不行）.*填的内容还在/');
+      check('PC｜保存一直断网：报"保存没成功、网络没连上、内容还在"，改的字还在框里，没有英文的 Failed to fetch',
+        `${await shows(netErr, 20000)}/${await stemBox.inputValue()}/${await page.locator('text=Failed to fetch').count()}`, 'true/断网时改的题干/0');
+      await page.unroute('**/api/admin/import/jobs/*/questions/*', dropAll);
+      await api(`/admin/import/jobs/${fj}/abandon`, 'POST', {});
+
+      // 限流（429）：页面说"服务商限流了，已经自动放慢、等它缓过来接着拆，不用点重新拆题"
+      const bj = (await api('/admin/import/jobs', 'POST', { subjectCode: 'pubeng', title: '限流' })).id;
+      await api(`/admin/import/jobs/${bj}/pages/1`, 'PUT', { text: `${qs(1)}\nSTUBSPLITFLAKY`, source: { kind: 'docx', filename: '限流.docx', part: 1, parts: 1 } });
+      await api(`/admin/import/jobs/${bj}/start`, 'POST', {});
+      await fetch(`${STUB}/stats?reset=1`);
+      await fetch(`${STUB}/stats?flaky=3&flakyStatus=429`);
+      await page.goto(`${BASE}/admin/import/${bj}`, { waitUntil: 'networkidle' });
+      await tick(page);
+      const busyNote = page.locator('[data-testid="split-busy"]');
+      check('PC｜被限流：写着服务商限流、已经自动放慢、不用点重新拆题；那一批写着几分钟后再试；没有重拆按钮',
+        `${await shows(busyNote, 15000)}/${/限流.*自动放慢.*不用点「重新拆题」/.test(await textOf(busyNote))}/${/1 分钟后再试/.test(await textOf(sp))}/${await page.locator('[data-testid="resplit"]').count()}`,
+        'true/true/true/0');
+
+      // 刷新进度时网络断了（自动重试几次都不行）：不停在报错上，写"正在重连"，网络好了接着刷
+      let gets = 0;
+      const dropGets = (route) => (route.request().method() === 'GET' ? (gets++, route.abort('failed')) : route.continue());
+      await page.route(`**/api/admin/import/jobs/${bj}`, dropGets);
+      const stale = page.locator('[data-testid="import-stale"]');
+      check('PC｜刷新进度断网：写着正在重连，上一次刷到的进度还在页面上', `${await shows(stale, 25000)}/${await shows(busyNote, 1000)}`, 'true/true');
+      await page.unroute(`**/api/admin/import/jobs/${bj}`, dropGets);
+      check('PC｜网络好了：接着刷，"正在重连"那行没了（刷新没有停）', await stale.waitFor({ state: 'hidden', timeout: 25000 }).then(() => true).catch(() => false), true);
+      check('PC｜（前提）刷新进度那几次确实被掐断了，而且自动重试过（不止 1 次）', gets > 1, true);
+      await api(`/admin/import/jobs/${bj}/abandon`, 'POST', {});
     }
 
     check(`${label}｜整个过程没有页面报错`, errors.join(' | ') || '无', '无');

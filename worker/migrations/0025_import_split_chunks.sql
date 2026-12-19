@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS import_split_chunks (
   pages_json TEXT NOT NULL,              -- 这一段有哪几页（页号数组）；切成一截一截的只有一页
   status TEXT NOT NULL,                  -- 待拆 / 拆题中 / 已拆 / 失败
   attempts INTEGER NOT NULL DEFAULT 0,
+  -- 服务商限流、过载（429、503）了几回、下一次最早什么时候再试（世界时）。限流不算在 attempts 里。
+  -- 这两列是表上线之后加的（2026-12）：线上那张表由 scripts/ci/ensure-columns.sh 补列，新库从这里建表就带着
+  rate_hits INTEGER NOT NULL DEFAULT 0,
+  next_try_at TEXT,
   result_json TEXT,                      -- 已拆：{ sections, answerKey, continuation }
   error TEXT,                            -- 最近一次没拆成的原因（给人看的，不带资料原文）
   cost_yuan REAL NOT NULL DEFAULT 0,

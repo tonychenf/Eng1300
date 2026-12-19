@@ -339,12 +339,12 @@ console.log('== 一批一批地拆（2026-12：拆好的批留着、只重拆没
   check('原因写给人看：超时说几秒、限流说限流、服务商的话带上、格式不对说哪里不对',
     [sf({ code: 'ai_timeout' }).reason, sf({ code: 'ai_error', status: 429 }).reason, sf({ code: 'ai_error', status: 400, detail: { code: 30001, message: 'Sorry, your account balance is insufficient' } }).reason,
       sf({ code: 'split_bad_shape', message: '第 1 部分没有 questions 数组' }).reason],
-    [`模型 ${SPLIT_TIMEOUT_MS / 1000} 秒还没写完`, 'AI 服务限流（一分钟内请求太多）', 'AI 服务报错（HTTP 400：Sorry, your account balance is insufficient）', '模型回的格式不对：第 1 部分没有 questions 数组']);
+    [`模型 ${SPLIT_TIMEOUT_MS / 1000} 秒还没写完`, 'AI 服务商限流（这个账号一分钟内用得太多）', 'AI 服务报错（HTTP 400：Sorry, your account balance is insufficient）', '模型回的格式不对：第 1 部分没有 questions 数组']);
 
   // splitPiece：真的发一次请求（假的 fetch），看截断、写坏、正常三种
   const realFetch = globalThis.fetch;
-  const reply = (content, finish = 'stop') => async () => ({ ok: true, status: 200,
-    json: async () => ({ choices: [{ message: { content }, finish_reason: finish }], usage: { prompt_tokens: 1000, completion_tokens: 8000 } }) });
+  const reply = (content, finish = 'stop') => async () => new Response(
+    JSON.stringify({ choices: [{ message: { content }, finish_reason: finish }], usage: { prompt_tokens: 1000, completion_tokens: 8000 } }), { status: 200 });
   const fakeDb = { prepare: () => ({ bind: () => ({}) }), batch: async () => [] };
   const settings = { base_url: 'http://fake', model: 'm', apiKey: 'k', price_in_per_m: 1, price_out_per_m: 2 };
   const args = { subjectId: 's', subjectName: 'S', types: [{ code: 'single_choice', name: '单项选择题', widget: 'choice' }], sectionTypes: [],
@@ -386,7 +386,7 @@ console.log('== 后一批看得到前一批结尾，接着写的答案并回上�
           ...(sees ? [] : [{ no: 1, questionType: 'short_answer', stem: part2.split('\n')[0], pageNo: 2 }]),
           { no: 2, questionType: 'short_answer', stem: '简述乙理论的主要观点。', answer: `乙理论的答案。\n${pad('丙', 35)}`, pageNo: 2 }] }],
         answerKey: [], continuation: sees ? { answer: part2 } : null };
-    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify(data) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } }) };
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(data) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } }), { status: 200 });
   };
   const fakeDb = { prepare: () => ({ bind: () => ({}) }), batch: async () => [] };
   const types = [{ code: 'short_answer', name: '简答', widget: 'text' }];

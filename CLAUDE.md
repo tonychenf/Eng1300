@@ -804,7 +804,26 @@ KaTeX 字体写成 data: 塞进样式表）——后一条是 `ui-rich` 盯控�
   （`validateSplit`）。**线上到底是哪种失败多，替身证明不了**：要看页面上逐批的原因。
 - 测试里的任务排队：一次醒来只给**最早**的一份分批，但会拆所有「拆题中」任务的批。哪段测试把任务留在「识别中」或「拆题中」，
   后面几段的拆题次数就会算上它（`ph2-import` 因此每段末尾都放弃掉自己的任务）。替身的拆题故障模拟：`/stats?flaky=K&flakyStatus=429`
-  （提示里带 STUBSPLITFLAKY 的接下来 K 次回错）、`/stats?splitMax=N`（一次超过 N 道题就回半截 JSON、`finish_reason=length`）。
+  （提示里带 STUBSPLITFLAKY 的接下来 K 次回错，`&flakyRetryAfter=S` 再带上 Retry-After）、`/stats?splitMax=N`（一次超过 N 道题就回半截 JSON、
+  `finish_reason=length`）、`/stats?splitDelay=MS`（每次拆题等这么久才回，`splitMaxInflight` 是同时在拆的最多几批）。
+- **服务商限流、过载（429、503）**（2026-12，用户："有的时候会说请求次数太多，被限流了"）。三层：
+  `lib/ai.js` 的 `chat` 当场等 2 秒、6 秒再发两回（带抖动；Retry-After 照办，超过 30 秒就不当场等、带着 `retryAfterMs` 报回去；
+  调用方设了时限的等完会超时就不等）；**被拒的那几次不记用量**（练习的每日上限按用量数，限流不能吃掉学员的次数）。
+  测试用 `AI_RETRY_DELAYS_MS`（逗号分隔的毫秒数）调短，`ph2-import`、`ui-ph2-import` 的 `.dev.vars` 里设了。
+  拆题还限流的批**不算那 3 次重试**，`rate_hits` 加一、`next_try_at` 按 1、2、4、8、15 分钟往后排（不早于 Retry-After），
+  被拒满 6 回（约半小时）才记失败；这次醒来不再领新的批；有限流过、没拆好的批时一次只拆 1 批（平常 2 批，以前 3 批常被限流）。
+  这两列是 0025 上线之后加的：新库从 0025 建表就带着，线上那张表由 `ensure-columns.sh` 补。出错时回的不是 JSON（网关的 HTML）
+  以前报成"连不上 AI 服务"、状态码丢了，现在照样按状态码认。
+- **出答案一次请求最多 20 道**（`ANSWER_GEN_PER_REQUEST`，同一批）：Workers 免费计划一次请求最多发 50 个子请求，一百多道一口气出，
+  后面的全报"子请求太多"，带资料答案的只落了答案、没解析。接口回 `next`（从哪道接着出，(ord, 题号) 游标——ord 在一章里不唯一）和
+  `remaining`，页面用 `web/src/lib/ai-answers.js` 一批一批调到完、合成一份结果（中途某批没成就停下，把出了的报出来、`interrupted` 写原因）。
+  带游标接着出的是后面的题，**不重出这一批没出来的**（否则一直失败的题会让页面一直调下去）。`?limit=` 改这个数（测试一次出完一章用，最多 100）。
+- **前端请求断网自动重发**（`web/src/api.js`，同一批，用户："有的时候保存 Failed to fetch"）：网络断了、网关回 502/503/504（不是我们
+  接口的 JSON）时，幂等的请求（GET、PUT、PATCH、DELETE，和传了 `retry: true` 的 POST——`postIdempotent`）等 0.8、2、4 秒重发；
+  普通 POST 不重发（建任务、入库发两遍做两遍）。最后还不行报 `NetworkError`（code `network`、status 0），说清"重试过、内容还在"或
+  "不知道到没到服务器、先刷新"，不再把英文的 Failed to fetch 给人看。导入页刷新进度没刷到不当出错：写一行"正在重连"、10 秒后接着刷
+  （以前下一次刷新挂在 data 变化上，没刷到就永远停了）；`act` 先做事再刷新，刷新没刷到不说"没成功"，出错时带上是哪一步。
+  浏览器测试里用 `page.route(…, r => r.abort('failed'))` 模拟断网（浏览器那边就是 Failed to fetch）。
 
 **删除内容组只删三个条件都满足的**（`DELETE /api/admin/bank/exams/:id`，CR-M4）：后台上传的、
 没发布的、没有学员数据（作答、答题记录、错题本）引用它的题。学员做过的只能撤回发布——

@@ -152,7 +152,10 @@ setai() {  # 参数：替身路径前缀（''/bad//wrongshape//fail/）
     -H 'Content-Type: application/json' \
     -d "{\"baseUrl\":\"http://127.0.0.1:$STUB_PORT$1/v1\",\"apiKey\":\"stub\",\"model\":\"stub-model\"}"
 }
-GEN_URL="$BASE/admin/bank/exams/biochem-ch01/ai-answers"
+# 一次请求默认只出 20 道（免费计划一次请求最多发 50 个子请求，2026-12），这一章 34 道：
+# 下面这些断言测的是一次出完一章的行为，带 limit=100；分批本身在「② AI 整个挂掉」后面单独测
+GEN_BASE="$BASE/admin/bank/exams/biochem-ch01/ai-answers"
+GEN_URL="$GEN_BASE?limit=100"
 gen() { curl -s -X POST "$GEN_URL" -H "Authorization: Bearer $ADMIN"; }
 
 # 没配 AI 时要说清楚去哪配，而不是回一句服务器错误
@@ -182,6 +185,20 @@ check "AI 挂掉不让整件事失败" "$(echo "$FAILED" | jq -r '.ok')" "true"
 check "一道都没生成" "$(echo "$FAILED" | jq -r '.generated')" "0"
 check "34 道全部记进失败清单" "$(echo "$FAILED" | jq -r '.failures | length')" "34"
 check "题面一道没丢" "$(one "SELECT COUNT(*) FROM questions WHERE exam_id='biochem-ch01';")" "34"
+
+# 分批：不带 limit 一次出 20 道，回 next（从哪道接着出）、remaining（后面还有几道）。AI 还挂着，所以题一直是缺答案——
+# 带 next 接着出的是后面的题，不会把第一批没出来的再出一遍（否则一直失败的题会让页面一直调下去）
+NMISS=$(one "SELECT COUNT(*) FROM questions WHERE exam_id='biochem-ch01' AND answer_state='缺答案';")
+# 失败清单按完成先后排（并发调 AI），比的是"是哪 20 道"，两边都按题号排好再比
+FIRST20=$(one "SELECT group_concat(question_id, ',') FROM (SELECT question_id FROM questions WHERE exam_id='biochem-ch01' AND answer_state='缺答案' ORDER BY ord, question_id LIMIT 20);" | tr ',' '\n' | sort | paste -sd, -)
+B1=$(curl -s -X POST "$GEN_BASE" -H "Authorization: Bearer $ADMIN")
+check "（前提）缺答案的题多于一批：$NMISS 道" "$([ "$NMISS" -gt 20 ] && echo yes)" "yes"
+check "不带 limit：这一批出按顺序的前 20 道，后面还剩 $((NMISS - 20)) 道、给出从哪接着出" \
+  "$(echo "$B1" | jq -r '"\(.attempted)/\(.remaining)/\(.next != null)/\([.failures[].questionId] | sort | join(","))"')" "20/$((NMISS - 20))/true/$FIRST20"
+B2=$(curl -s -X POST "$GEN_BASE?$(echo "$B1" | jq -r '"afterOrd=\(.next.afterOrd)&afterId=\(.next.afterId | @uri)"')" -H "Authorization: Bearer $ADMIN")
+check "带上 next 接着出：出的是后面那 $((NMISS - 20)) 道（和第一批一道不重），出完 remaining 0、next 空" \
+  "$(echo "$B2" | jq -r '"\(.attempted)/\(.remaining)/\(.next)"')/$(jq -rn --argjson a "$B1" --argjson b "$B2" '([$a.failures[].questionId] + [$b.failures[].questionId]) | unique | length')" \
+  "$((NMISS - 20))/0/null/$NMISS"
 
 # ③ 正常路径
 # 2026-10-03：考点和答案同一次调用要（用户：考点由题库里的题产生）。先放一个本学科已有的考点进库
