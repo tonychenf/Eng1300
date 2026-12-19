@@ -426,6 +426,15 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
   const jobIssues = issues.filter((i) => i.pageNo == null || i.scope === 'job');
   const qsOn = (p) => draft.sections.flatMap((s, si) => s.questions.map((q) => ({ ...q, si, section: s }))).filter((q) => q.pageNo === p.pageNo);
   const resolve = (ids) => act('处理可疑处', () => postIdempotent(`/admin/import/jobs/${jobId}/issues/resolve`, { ids }));
+  // 选项不齐的选择题（拆题时模型常把选项整个丢掉）：一键从原文抄回来，不用一道道手动补
+  const optionIssues = issues.filter((i) => i.rule === 'options').length;
+  async function fillOptions() {
+    const r = await act('找回选项', () => postIdempotent(`/admin/import/jobs/${jobId}/fill-options`));
+    if (!r) return;
+    setMsg(r.filled
+      ? `从原文找回了 ${r.filled} 道题的选项${r.missing ? `；还有 ${r.missing} 道在原文里没找到，请对照原文手动补` : ''}`
+      : '原文里没找到这些题的选项（题干和原文对不上，或者原文里就没有 A、B、C、D），请对照下面的原文手动补');
+  }
   async function retakePage(file) {
     if (!file) return;
     const edited = cur ? qsOn(cur).filter((q) => (draft.edited || {})[q.id]).length : 0;
@@ -466,6 +475,12 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
         {jobIssues.filter((i) => !i.resolved).map((i) => (
           <IssueLine key={i.id} issue={i} busy={busy} onOk={() => resolve([i.id])} />
         ))}
+        {optionIssues ? (
+          <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
+            <span className="small">{optionIssues} 道选择题的选项不齐</span>
+            <button className="btn" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
+          </div>
+        ) : null}
         <div className="row" style={{ gap: 6, marginTop: 8 }}>
           <button className="btn ghost sm" disabled={pageIdx <= 0} onClick={() => setPageIdx(pageIdx - 1)}>上一页</button>
           <button className="btn ghost sm" disabled={pageIdx >= shown.length - 1} onClick={() => setPageIdx(pageIdx + 1)} data-testid="review-next">下一页</button>

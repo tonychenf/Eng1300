@@ -92,7 +92,8 @@ echo "== 权限 =="
 for spec in "GET /admin/import/jobs" "POST /admin/import/jobs" "GET /admin/import/jobs/x" "PUT /admin/import/jobs/x/pages/1" \
             "POST /admin/import/jobs/x/start" "PATCH /admin/import/jobs/x/questions/q1" "POST /admin/import/jobs/x/issues/resolve" \
             "POST /admin/import/jobs/x/pages/1/ok" "PUT /admin/import/jobs/x/pages/1/retake" "POST /admin/import/jobs/x/commit" \
-            "POST /admin/import/jobs/x/abandon" "POST /admin/import/jobs/x/resplit" "DELETE /admin/import/jobs/x/questions/q1"; do
+            "POST /admin/import/jobs/x/abandon" "POST /admin/import/jobs/x/resplit" "DELETE /admin/import/jobs/x/questions/q1" \
+            "POST /admin/import/jobs/x/fill-options"; do
   set -- $spec
   check "学员令牌调 $1 $2 → 403" "$(code -X "$1" "$BASE$2" -H "Authorization: Bearer $STU" -d '{}')" "403"
 done
@@ -503,6 +504,49 @@ check "重新拆题：限流的回数、等待清零" \
 tick
 check "重拆成功 → 待核对" "$(one "SELECT status FROM import_jobs WHERE job_id = '$RA';")" "待核对"
 A -X POST "$BASE/admin/import/jobs/$RA/abandon" >/dev/null
+
+echo
+echo "== 模型把选择题的选项丢了：拆完从原文找回；已经在核对的草稿一键找回（2026-12）=="
+# 照用户的 Word 资料：选项「A. …  B. …」挤在一行、题后「答案：X」。替身 dropOptions=1 照真模型把 options 全回 null
+OPT=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"选项"}' | jq -r '.id')
+put_raw "$OPT" 1 "一、单项选择题
+1. 学习过程中，下面不属于学习者因素的是（ ）
+A. 已有知识  B. 学习动机  C. 教室灯光  D. 认知风格
+答案：C
+2. 下列关于记忆叙述正确的是（ ）
+A. 记忆只有一种  B. 遗忘先快后慢
+C. 复述没有作用  D. 记忆与理解无关
+3. 这道题原文里没有选项（ ）
+答案：A" 1 >/dev/null
+A -X POST "$BASE/admin/import/jobs/$OPT/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+curl -s -o /dev/null "$STUB/stats?dropOptions=1"
+tick
+A "$BASE/admin/import/jobs/$OPT" > "$WORK/opt.json"
+optq() { jq -r --argjson n "$2" '[.draft.sections[].questions[] | select(.no == $n)][0].options | if . == null then "null" else join("|") end' "$1"; }
+check "拆题 1 次、进待核对，3 道题" \
+  "$(stats | jq -r '.splitCalls')/$(jq -r '"\(.job.status)/\([.draft.sections[].questions[]] | length)"' "$WORK/opt.json")" "1/待核对/3"
+check "模型没给选项：第 1 题（四个挤在一行）从原文找回来了" "$(optq "$WORK/opt.json" 1)" "A. 已有知识|B. 学习动机|C. 教室灯光|D. 认知风格"
+check "第 2 题（两行各两个）也找回来了" "$(optq "$WORK/opt.json" 2)" "A. 记忆只有一种|B. 遗忘先快后慢|C. 复述没有作用|D. 记忆与理解无关"
+check "原文里就没有选项的第 3 题：还是空的、报「选项不齐」；有选项的两道不报" \
+  "$(optq "$WORK/opt.json" 3)/$(jq -r '[.issues[] | select(.rule == "options") | .message] | "\(length)/\(.[0] | test("第 3 题"))"' "$WORK/opt.json")" "null/1/true"
+# 这次上线之前拆好的草稿：选项是空的。用改题接口把第 1、2 题的选项清掉模拟
+Q1=$(jq -r '[.draft.sections[].questions[] | select(.no == 1)][0].id' "$WORK/opt.json")
+Q2O=$(jq -r '[.draft.sections[].questions[] | select(.no == 2)][0].id' "$WORK/opt.json")
+A -X PATCH "$BASE/admin/import/jobs/$OPT/questions/$Q1" -d '{"options":null}' >/dev/null
+A -X PATCH "$BASE/admin/import/jobs/$OPT/questions/$Q2O" -d '{"options":["A. 记忆只有一种","B. 遗忘先快后慢"]}' >/dev/null
+check "（前提）清掉之后 3 处「选项不齐」" "$(A "$BASE/admin/import/jobs/$OPT" | jq -r '[.issues[] | select(.rule == "options")] | length')" "3"
+check "从原文找回选项 → 200，补了 2 道（空的、只有 A、B 的），1 道原文里没有" \
+  "$(code -X POST "$BASE/admin/import/jobs/$OPT/fill-options" -H "Authorization: Bearer $ADMIN")/$(jq -r '"\(.filled)/\(.missing)"' "$WORK/last.json")" "200/2/1"
+A "$BASE/admin/import/jobs/$OPT" > "$WORK/opt.json"
+check "存进了草稿：第 1、2 题又是四个选项，只剩第 3 题报「选项不齐」" \
+  "$(optq "$WORK/opt.json" 1)/$(optq "$WORK/opt.json" 2 | tr '|' '\n' | wc -l)/$(jq -r '[.issues[] | select(.rule == "options")] | length' "$WORK/opt.json")" \
+  "A. 已有知识|B. 学习动机|C. 教室灯光|D. 认知风格/4/1"
+check "再点一次什么都不动（断网重发也一样）" \
+  "$(code -X POST "$BASE/admin/import/jobs/$OPT/fill-options" -H "Authorization: Bearer $ADMIN")/$(jq -r '"\(.filled)/\(.missing)"' "$WORK/last.json")" "200/0/1"
+A -X POST "$BASE/admin/import/jobs/$OPT/abandon" >/dev/null
+check "不在核对的任务 → 409；没有的任务 → 404" \
+  "$(code -X POST "$BASE/admin/import/jobs/$OPT/fill-options" -H "Authorization: Bearer $ADMIN")/$(code -X POST "$BASE/admin/import/jobs/imp-nope/fill-options" -H "Authorization: Bearer $ADMIN")" "409/404"
 
 echo
 echo "== 小结: $PASS 通过, $FAIL 失败 =="

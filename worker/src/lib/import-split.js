@@ -20,6 +20,8 @@
 //   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
 import { AI_BUSY_STATUS, chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
+import { fillOptionsFromSource } from './import-options.js';
+import { optionLetters } from './import-checks.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
 export const SPLIT_CHARS_PER_CALL = 9000;
@@ -120,7 +122,8 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
       + '按它是什么照抄进顶层的 continuation：{"stem":null,"options":null,"answer":"…","explanation":null}（只填接着写的那几项）；不是接着写的，continuation 写 null。' : '',
     '规则：',
     '- 题干、选项照原文抄，不要改字、不要补全、不要翻译；看不清的保留原样。',
-    '- 选择题的 options 写成 ["A. …","B. …","C. …","D. …"]；不是选择题 options 写 null。',
+    '- 选择题一定要写 options，写成 ["A. …","B. …","C. …","D. …"]，一个选项一项、照原文抄全：'
+      + '原文几个选项挤在同一行（「A. 甲  B. 乙  C. 丙  D. 丁」）也要拆开，不要因为省字省掉选项；不是选择题 options 写 null。',
     '- 阅读、段落填空的原文写进 passage；书上写了本部分题数（如"(1×25)"）就写进 printedCount，没写就 null。',
     '- 资料里印着这道题的答案就照抄进 answer：题后的「答案：B」「【答案】B」、表格里的答案列、题干括号里已经填好的选项都算'
       + '（题干里把填好的答案去掉、留空括号）；选择题只写字母，填空题几个空的答案按顺序用「；」隔开；没有写 null。',
@@ -143,7 +146,7 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
     '- 页眉、页脚、说明文字（「复习提示」「注意」之类）不是题，不要拆成题。',
     '- 输出紧凑的 JSON，不要缩进、不要换行（字段里的换行写 \\n）；值是 null 的键可以不写，pageNo 一定要写。',
     '只输出这个形状：{"sections":[{"type":"…","title":"…","passage":null,"printedCount":null,"continues":false,' +
-      '"questions":[{"no":1,"questionType":"…","stem":"…","options":null,"answer":null,"explanation":null,"handwrittenAnswer":null,"pageNo":1,"doubt":null}]}],' +
+      '"questions":[{"no":1,"questionType":"…","stem":"…","options":["A. …","B. …","C. …","D. …"],"answer":null,"explanation":null,"handwrittenAnswer":null,"pageNo":1,"doubt":null}]}],' +
       `"answerKey":[]${tail ? ',"continuation":null' : ''}}`,
     '',
     pagesText,
@@ -192,15 +195,30 @@ const optionFromObject = (o) => {
   const text = [o.text, o.content, o.value].find((v) => typeof v === 'string' || typeof v === 'number');
   return label && text != null ? `${label.trim()}. ${text}` : null;
 };
+const PACKED_SPLIT = /\s+(?=[(（]?[A-HＡ-Ｈ]\s*[.．、:：)）])/;
+/** 一项里挤着几个选项（"A. 甲  B. 乙"，照原文一行抄进一项）：拆开。拆出来的标号得是挨着往下的，不然原样留着 */
+function splitPacked(x) {
+  const parts = x.split(PACKED_SPLIT).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return [x];
+  const letters = optionLetters(parts);
+  const first = 'ABCDEFGH'.indexOf(letters[0]);
+  return first >= 0 && letters.every((l, i) => l === 'ABCDEFGH'[first + i]) ? parts : [x];
+}
+// 照抄示例的占位（"A. …"）：标号后面什么都没有
+const placeholderOption = (x) => textOrNull(x.replace(/^\s*[(（]?[A-Za-zＡ-Ｈ]\s*[.．、:：)）]?\s*/, '')) === null;
+
 /**
- * 选项规整成字符串数组："A. …" 的数组原样；{"A":"…"}、[{label,text}]、"A. … B. …" 这几种写法换成数组；
- * 换不出来的返回 { bad: true }（选项丢了，调用方记 doubt）。
+ * 选项规整成字符串数组："A. …" 的数组原样（一项里挤着几个的拆开）；{"A":"…"}、[{label,text}]、"A. … B. …" 这几种写法换成数组；
+ * 照抄示例的占位项去掉，全是占位就是没有选项；换不出来的返回 { bad: true }（选项丢了，调用方记 doubt）。
  */
 export function normalizeOptions(o) {
   if (o == null) return { options: null };
   if (Array.isArray(o)) {
     if (!o.length) return { options: null };
-    if (o.every((x) => typeof x === 'string' || typeof x === 'number')) return { options: o.map(String) };
+    if (o.every((x) => typeof x === 'string' || typeof x === 'number')) {
+      const opts = o.map(String).flatMap(splitPacked).filter((x) => !placeholderOption(x));
+      return { options: opts.length ? opts : null };
+    }
     const conv = o.map((x) => (x && typeof x === 'object' ? optionFromObject(x) : null));
     return conv.every(Boolean) ? { options: conv } : { options: null, bad: true };
   }
@@ -553,5 +571,7 @@ export function assembleSplit(results, pages, types) {
   const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
   const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey || []), { docOf: (n) => docOfPage.get(n) ?? null });
   normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
+  // 模型丢了的选项从原文抄回来（lib/import-options.js）
+  fillOptionsFromSource(sections, pages, types);
   return { sections, answerKeyUnmatched };
 }

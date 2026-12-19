@@ -180,6 +180,7 @@ let splitCalls = 0;
 //   flaky=K      接下来 K 次提示里带 STUBSPLITFLAKY 的拆题调用回 HTTP flakyStatus（默认 500；429 是限流）
 //                flakyRetryAfter=S 时那几次回复带 Retry-After: S（服务商说多少秒以后再来）
 //   splitDelay=MS 每次拆题调用等这么久才回（量同时在拆几批：splitMaxInflight）
+//   dropOptions=1 照真模型（2026-12 用户的 Word 资料）把选择题的选项整个丢掉：options 一律回 null，题干、答案照常
 // splitLog 记每次拆题调用拆的是哪几页、几道题、看没看到上一批的尾巴
 let splitMax = 0;
 let flakyLeft = 0;
@@ -188,6 +189,7 @@ let flakyRetryAfter = null;
 let splitDelay = 0;
 let splitInflight = 0;
 let splitMaxInflight = 0;
+let dropOptions = false;
 const splitLog = [];
 // 照转写稿的格式拆：每个【第 N 张照片】块里，"数字. 题干"起一道题，下面的 A) B) C) D) 是选项。
 // 后一段标 continues: true（转写稿的选择题一组一直往下编号），由 Worker 并回去。
@@ -245,6 +247,7 @@ function stubSplit(prompt) {
       for (const o of ln.matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)) q.options.push(`${o[1]}. ${o[2].trim()}`);
     }
   }
+  if (dropOptions) for (const q of questions) q.options = null;
   return { sections: [{ type: '选择填空', title: '单项选择题', passage: null, printedCount: null, continues: prompt.includes('上一段最后一部分'), questions }], answerKey };
 }
 
@@ -259,8 +262,9 @@ const server = http.createServer((req, res) => {
     if (q.get('reset') === '1') {
       pointsMaxInflight = 0; pointsCalls = 0; thinkingRejects = 0; importOcrCalls.length = 0; splitCalls = 0;
       splitMax = 0; flakyLeft = 0; flakyStatus = 500; flakyRetryAfter = null; splitLog.length = 0;
-      splitDelay = 0; splitMaxInflight = 0;
+      splitDelay = 0; splitMaxInflight = 0; dropOptions = false;
     }
+    if (q.has('dropOptions')) dropOptions = q.get('dropOptions') === '1';
     if (q.has('splitMax')) splitMax = Number(q.get('splitMax'));
     if (q.has('flaky')) {
       flakyLeft = Number(q.get('flaky')); flakyStatus = Number(q.get('flakyStatus') || 500);

@@ -1,0 +1,182 @@
+// 选择题的选项从原文里找回来（2026-12，用户的教育心理学复习资料）。
+//
+// 拆题的模型时常把选项整个丢掉：原文「A. 学生与教师  B. 教育行政部门  C. 教学内容  D. 教学媒体和教学环境」明明在，
+// 题干、资料答案都读到了，options 却是空的（核对页 62 处「选项不齐，认出 0 个」）。选项照原文抄就行，
+// 不需要模型理解什么，所以这一步不靠模型：按题干在那一页原文里找到这道题，把后面带 A–H 标号的选项按原文抄回来。
+//
+// 只补**选择题**里选项不齐的（缺、重、不从 A 起），从原文找到的比现在的多才换；找不到就不动，
+// 「选项不齐」照样报出来让人看。拆题合并时自动跑一遍（assembleSplit），已经在核对的草稿由核对页的按钮再跑一遍。
+import { QUESTION_START } from '../import/doc-text.js';
+import { optionLetters } from './import-checks.js';
+
+const LETTERS = 'ABCDEFGH';
+const FULL = 'ＡＢＣＤＥＦＧＨ';
+// 选项标号：行首、空白或右括号后面的「A.」「A．」「A、」「A:」「A)」「(A)」「（A）」（全角字母也算）。
+// 前面是汉字、字母的不算（「维生素A.」「Type A:」不是选项）
+const labelRe = (i) => new RegExp(`(?<=^|[\\s)）])[(（]?[${LETTERS[i]}${FULL[i]}]\\s*[.．、:：)）]`, 'gmu');
+// 答案、解析另起一行：这道题的选项到这里为止
+const ANSWER_LINE = /^\s*(?:【\s*(?:参考)?(?:答案|解析|分析)\s*】|(?:参考答案|正确答案|答案?|解析|分析)\s*[:：])/;
+// 选项后面同一行跟着的答案（「D. 桑代克  答：D」）
+const INLINE_ANSWER = /\s+(?:【\s*(?:参考)?(?:答案|解析)\s*】|(?:参考答案|正确答案|答案?|解析)\s*[:：]).*$/;
+// 题干里的题号（模型有时把「1.」也抄进 stem）
+const LEADING_NO = /^\s*(?:\d{1,3}\s*[.．、)）]|[(（]\s*\d{1,3}\s*[)）])\s*/;
+// 题干第一个选项最远在题干后多少字（防止题干没有选项时把后面别的题的选项认过来）
+const MAX_GAP = 600;
+const KEY_LEN = 10;
+
+/**
+ * 去掉空白、全角字母数字标点换成半角、弯引号换成直引号后的串，和每个字在原文里的位置。
+ * 不用 NFKC：一页两三千字逐字 normalize 太费 CPU（Worker 免费档一次 10ms），要统一的只有全角 ASCII 这一段
+ */
+function squashMap(text) {
+  let s = '';
+  const at = [];
+  for (let i = 0; i < text.length; i++) {
+    let c = text.charCodeAt(i);
+    if (c === 32 || (c >= 9 && c <= 13) || c === 0x3000 || c === 0xa0) continue;
+    if (c >= 0xff01 && c <= 0xff5e) c -= 0xfee0;
+    else if (c === 0x201c || c === 0x201d) c = 0x22;   // 弯引号：模型常换成直引号
+    else if (c === 0x2018 || c === 0x2019) c = 0x27;
+    s += String.fromCharCode(c);
+    at.push(i);
+  }
+  return { s, at };
+}
+const squash = (x) => squashMap(String(x || '')).s;
+
+/**
+ * 题干在这一页原文里从哪开始（原文的下标）。拿题干的几截（开头、往后 8 字、往后 16 字）去找：
+ * 模型会改动题干里的个别地方（把填好的答案从括号里去掉、换引号），一截对不上换一截。
+ * from：这一页上一道题的位置，先往后找（同样的题干出现两次时按顺序认）；找不到再从头找。
+ */
+export function locateStem(stem, page, from = 0) {
+  const key = squash(String(stem || '').replace(LEADING_NO, ''));
+  if (key.length < 4) return -1;
+  // 开头那截先找，找不到才用后面的：后面那截常是「正确的是（）」这种好几道题都有的话，拿它找会认到前一道题上。
+  // 后面的截取满 KEY_LEN 个字才用（太短的到处都有）
+  const offsets = [0, 8, 16].filter((o) => o === 0 || o + KEY_LEN <= key.length);
+  const sqFrom = page.at.findIndex((p) => p >= from);
+  for (const start of sqFrom >= 0 ? [sqFrom, 0] : [0]) {
+    for (const o of offsets) {
+      const k = page.s.indexOf(key.slice(o, o + KEY_LEN), start);
+      if (k >= 0) return page.at[Math.max(start, k - o)];
+    }
+  }
+  return -1;
+}
+
+/**
+ * 从 pos（题干开头）往后读这道题的选项。到下一道题、答案行、大题标题为止；每个选项不跨行；
+ * 标号要按 A、B、C… 的顺序挨着出现（两个选项之间除了空白不能夹别的字）。不到两个返回 null。
+ * @returns ["A. …", "B. …", …] | null
+ */
+export function optionsAfter(text, pos) {
+  // 这道题的范围：题干所在行之后，第一行题号开头 / 答案开头的行之前
+  const lineEnd = text.indexOf('\n', pos);
+  let end = text.length;
+  if (lineEnd >= 0) {
+    let at = lineEnd + 1;
+    while (at < text.length) {
+      const eol = text.indexOf('\n', at);
+      const line = text.slice(at, eol < 0 ? text.length : eol);
+      if (QUESTION_START.test(line) || ANSWER_LINE.test(line)) { end = at; break; }
+      if (eol < 0) break;
+      at = eol + 1;
+    }
+  }
+  const region = text.slice(pos, end);
+  // 题干里也可能有个像标号的「A、」（「把 A、B 两组……」）：从它起凑不齐两个选项，就换下一个 A 再试
+  const firstA = labelRe(0);
+  for (let a = firstA.exec(region); a && a.index <= MAX_GAP; a = firstA.exec(region)) {
+    const got = sequenceFrom(region, a);
+    if (got) return got;
+  }
+  return null;
+}
+
+/** 从这个 A 起按 B、C… 往下凑；凑不到两个、有空选项返回 null */
+function sequenceFrom(region, a) {
+  const found = [{ textStart: a.index + a[0].length }];
+  found[0].textEnd = lineEndOf(region, found[0].textStart);
+  for (let i = 1; i < LETTERS.length; i++) {
+    const re = labelRe(i);
+    re.lastIndex = found[i - 1].textStart;
+    const m = re.exec(region);
+    if (!m) break;
+    const prev = found[i - 1];
+    // 上一个选项所在行读完、到这个标号之间只能是空白（选项不跨行；夹着别的字说明不是挨着的选项）
+    if (region.slice(prev.textEnd, m.index).trim()) break;
+    prev.textEnd = Math.min(m.index, prev.textEnd);
+    found.push({ textStart: m.index + m[0].length });
+    found[i].textEnd = lineEndOf(region, found[i].textStart);
+  }
+  if (found.length < 2) return null;
+  const out = found.map((f, i) => {
+    const body = region.slice(f.textStart, f.textEnd).replace(INLINE_ANSWER, '').trim();
+    return body ? `${LETTERS[i]}. ${body}` : null;
+  });
+  return out.every(Boolean) ? out : null;
+}
+const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
+
+/** 选项是不是齐的：至少两个，标号从 A 起挨着、不缺不重 */
+export function optionsComplete(options) {
+  const letters = optionLetters(options);
+  return letters.length >= 2 && letters.every((l, i) => l === LETTERS[i]);
+}
+
+const DROPPED_DOUBT = '选项没读出来（模型给的格式不对），请对照原文补上';
+
+/**
+ * 草稿里选项不齐的选择题，从原文找回选项（就地改）。
+ * @param sections 草稿的 sections（题上有 pageNo、stem、options、questionType）
+ * @param pages    [{ pageNo, text }]，按页序；题在一页末尾、选项在下一页开头时接着往下一页找
+ * @param types    本学科题型 [{ code, widget }]
+ * @returns { filled: [题的 id 或题号…], missing: 还是不齐的选择题数 }
+ */
+export function fillOptionsFromSource(sections, pages, types) {
+  const choice = new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code));
+  const ordered = [...pages].filter((p) => p && typeof p.text === 'string').sort((a, b) => a.pageNo - b.pageNo);
+  const idx = new Map(ordered.map((p, i) => [p.pageNo, i]));
+  const maps = new Map();
+  const mapOf = (no) => {
+    if (!maps.has(no)) maps.set(no, squashMap(ordered[idx.get(no)].text));
+    return maps.get(no);
+  };
+  const cursor = new Map();   // 每页找到哪了
+  const filled = [];
+  let missing = 0;
+  for (const s of sections) {
+    for (const q of s.questions) {
+      if (!choice.has(q.questionType)) continue;
+      const done = optionsComplete(q.options) && q.options.length >= 4;
+      // 先在模型说的那一页找，找不到再看前后一页（一批几页时模型偶尔写错页号）
+      const at = idx.get(q.pageNo);
+      let i = null;
+      let pos = -1;
+      for (const j of at == null ? [] : [at, at + 1, at - 1]) {
+        if (!ordered[j]) continue;
+        pos = locateStem(q.stem, mapOf(ordered[j].pageNo), j === at ? cursor.get(ordered[j].pageNo) || 0 : 0);
+        if (pos >= 0) { i = j; break; }
+      }
+      if (pos < 0) { if (!done) missing++; continue; }
+      const page = ordered[i];
+      cursor.set(page.pageNo, pos + 1);
+      if (done) continue;
+      // 这一页剩下的字，接上下一页（选项可能翻到了下一页开头）
+      const next = ordered[i + 1];
+      const text = page.text + (next ? `\n${next.text}` : '');
+      const got = optionsAfter(text, pos);
+      const better = got && (!optionsComplete(q.options) || got.length > q.options.length);
+      if (better) {
+        q.options = got;
+        if (q.doubt) {
+          const rest = q.doubt.split('；').filter((d) => d !== DROPPED_DOUBT).join('；');
+          q.doubt = rest || null;
+        }
+        filled.push(q.id ?? q.no);
+      } else if (!optionsComplete(q.options)) missing++;
+    }
+  }
+  return { filled, missing };
+}
