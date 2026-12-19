@@ -352,19 +352,21 @@ async function splitTick(env, done) {
         await failJob(db, job_id, '「文字解析 AI」和「图片解析 AI」都没配，拆不了题。到 AI 配置页配好后点「重新拆题」');
       }
     } else {
+      // 一轮一轮来：一轮领到并发上限那么多批、一起拆，拆完再领下一轮（切出来的两半下一轮就能领到）
       const skip = new Set();
       const started = Date.now();
-      let claims = 0;
-      const worker = async () => {
-        while (claims < SPLIT_LIMITS.perTick && Date.now() - started < SPLIT_LIMITS.budgetMs) {
-          claims++;
+      let claimed = 0;
+      while (claimed < SPLIT_LIMITS.perTick && Date.now() - started < SPLIT_LIMITS.budgetMs) {
+        const round = [];
+        while (round.length < SPLIT_LIMITS.concurrency && claimed < SPLIT_LIMITS.perTick) {
           const row = await claimPiece(db, skip);
-          if (!row) return;
-          await runPiece(env, row, settings, cache, skip);
-          done.splitCalls++;
+          if (!row) break;
+          round.push(row);
+          claimed++;
         }
-      };
-      await Promise.all(Array.from({ length: SPLIT_LIMITS.concurrency }, worker));
+        if (!round.length) break;
+        await Promise.all(round.map(async (row) => { await runPiece(env, row, settings, cache, skip); done.splitCalls++; }));
+      }
     }
   }
 
