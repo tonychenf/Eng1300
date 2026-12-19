@@ -8,6 +8,7 @@
 // 「选项不齐」照样报出来让人看。拆题合并时自动跑一遍（assembleSplit），已经在核对的草稿由核对页的按钮再跑一遍。
 import { QUESTION_START } from '../import/doc-text.js';
 import { optionLetters } from './import-checks.js';
+import { finalHandwriting } from './import-hand.js';
 
 const LETTERS = 'ABCDEFGH';
 const FULL = 'ＡＢＣＤＥＦＧＨ';
@@ -196,37 +197,20 @@ const DROPPED_DOUBT = '选项没读出来（模型给的格式不对），请对
  */
 export function fillOptionsFromSource(sections, pages, types) {
   const choice = new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code));
-  const ordered = [...pages].filter((p) => p && typeof p.text === 'string').sort((a, b) => a.pageNo - b.pageNo);
-  const idx = new Map(ordered.map((p, i) => [p.pageNo, i]));
-  const maps = new Map();
-  const mapOf = (no) => {
-    if (!maps.has(no)) maps.set(no, squashMap(ordered[idx.get(no)].text));
-    return maps.get(no);
-  };
-  const cursor = new Map();   // 每页找到哪了
+  const loc = sourceLocator(pages);
   const filled = [];
   let missing = 0;
   for (const s of sections) {
     for (const q of s.questions) {
       if (!choice.has(q.questionType)) continue;
       const done = optionsComplete(q.options) && q.options.length >= 4;
-      // 先在模型说的那一页找，找不到再看前后一页（一批几页时模型偶尔写错页号）
-      const at = idx.get(q.pageNo);
-      let i = null;
-      let pos = -1;
-      for (const j of at == null ? [] : [at, at + 1, at - 1]) {
-        if (!ordered[j]) continue;
-        pos = locateStem(q.stem, mapOf(ordered[j].pageNo), j === at ? cursor.get(ordered[j].pageNo) || 0 : 0);
-        if (pos >= 0) { i = j; break; }
-      }
-      if (pos < 0) { if (!done) missing++; continue; }
-      const page = ordered[i];
-      cursor.set(page.pageNo, pos + 1);
+      const hit = loc.find(q);
+      if (!hit) { if (!done) missing++; continue; }
       if (done) continue;
       // 这一页剩下的字，接上下一页（选项可能翻到了下一页开头）
-      const next = ordered[i + 1];
-      const text = page.text + (next ? `\n${next.text}` : '');
-      const got = optionsAfter(text, pos);
+      const next = loc.ordered[hit.i + 1];
+      const text = loc.ordered[hit.i].text + (next ? `\n${next.text}` : '');
+      const got = optionsAfter(text, hit.pos);
       const better = got && (!optionsComplete(q.options) || got.length > q.options.length);
       if (better) {
         q.options = got;
@@ -239,4 +223,69 @@ export function fillOptionsFromSource(sections, pages, types) {
     }
   }
   return { filled, missing };
+}
+
+/**
+ * 按题干在原文里找题：先在模型说的那一页找（同一页从上一道找到的地方往后，重复的题干按顺序认），
+ * 找不到再看前后一页（一批几页时模型偶尔写错页号）。
+ * @returns { ordered: 按页序的页, find(q) → { i: 第几页, pos: 题干在那页原文里的下标 } | null }
+ */
+function sourceLocator(pages) {
+  const ordered = [...pages].filter((p) => p && typeof p.text === 'string').sort((a, b) => a.pageNo - b.pageNo);
+  const idx = new Map(ordered.map((p, i) => [p.pageNo, i]));
+  const maps = new Map();
+  const mapOf = (no) => {
+    if (!maps.has(no)) maps.set(no, squashMap(ordered[idx.get(no)].text));
+    return maps.get(no);
+  };
+  const cursor = new Map();   // 每页找到哪了
+  return {
+    ordered,
+    find(q) {
+      const at = idx.get(q.pageNo);
+      for (const j of at == null ? [] : [at, at + 1, at - 1]) {
+        if (!ordered[j]) continue;
+        const no = ordered[j].pageNo;
+        const pos = locateStem(q.stem, mapOf(no), j === at ? cursor.get(no) || 0 : 0);
+        if (pos >= 0) { cursor.set(no, pos + 1); return { i: j, pos }; }
+      }
+      return null;
+    },
+  };
+}
+
+const HAND_MARK = /【\s*手写\s*[:：]?\s*([^】\n]*)】/g;
+
+/**
+ * 书上手写的答案按原文读（2026-12-19）。识别时手写的标成「【手写：…】」写在题号那一行末尾（有时写在选项那几行后面）；
+ * 拆题的模型转述时常把括号里的颜色丢掉（「B→A（红笔改）」写成「B→A」），甚至整个不写——
+ * 而红笔写的要当资料答案采用（adoptRedAnswers），颜色不能丢。所以按题干在原文里找到这道题，
+ * 读它到下一题之前的【手写：…】：有就以原文为准（模型写的不一样也按原文），几处的取最后一处（改过的、红笔的在后）；没有就不动。
+ * @returns 按原文改了的题数
+ */
+export function handFromSource(sections, pages) {
+  const loc = sourceLocator(pages);
+  let changed = 0;
+  for (const s of sections) {
+    for (const q of s.questions) {
+      const hit = loc.find(q);
+      if (!hit) continue;
+      const text = loc.ordered[hit.i].text;
+      // 这道题的范围：题干所在行，到下一行题号开头的为止
+      let end = lineEndOf(text, hit.pos);
+      while (end < text.length) {
+        const eol = lineEndOf(text, end + 1);
+        if (QUESTION_START.test(text.slice(end + 1, eol))) break;
+        end = eol;
+      }
+      const marks = [...text.slice(hit.pos, end).matchAll(HAND_MARK)].map((m) => finalHandwriting(m[1])).filter((h) => h.answer);
+      if (!marks.length) continue;
+      const h = marks[marks.length - 1];
+      q.handwrittenAnswer = h.answer;
+      q.handwrittenFrom = h.from;
+      q.handwrittenRed = h.red;
+      changed++;
+    }
+  }
+  return changed;
 }
