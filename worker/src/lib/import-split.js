@@ -17,18 +17,17 @@
 // 资料里的答案（2026-12，用户："我手上的材料里面可能就包含答案了，这块你要解析出来"）：
 //   题后印着的（「答案：B」、题干括号里已经填好的）写进这道题的 answer，解析写进 explanation；
 //   集中列在一处的（章末「参考答案」、答案表、「1-5 BCADB」）写进 answerKey，这里按题号对回题上（applyAnswerKey）。
-//   手写在题旁的仍是 handwrittenAnswer——那是做题的人写的，可能是错的，只拿来比、不采用。
-//   手写改过的（黑笔写 B、红笔改成 A，识别时写成「【手写：B→A（红笔改）】」）取改后的 A，
-//   改之前的记在 handwrittenFrom 给人看（2026-12，用户拍的英语题书第 177 题）。
-//   **红笔写的当资料答案采用**（用户 2026-12-19："红笔改正的答案直接采用吧"——红笔是对过答案改的）：
-//   资料上没印答案时 answer 就用它（adoptRedAnswers）；印了、又和红笔不一样的，记疑点、先按印的。
-//   黑笔写的照旧只拿来比。
+//   手写在题旁的是 handwrittenAnswer。**哪个算数看写的人有没有把它划掉、涂掉，不看笔的颜色**
+//   （用户 2026-12-20；前一天那一版按红笔认，见 lib/import-hand.js）：识别时写成「【手写：B（划掉）】【手写：A】」，
+//   没划掉的 A 是手写答案，划掉的 B 记在 handwrittenStruck 给人看（2026-12，用户拍的英语题书第 177 题）。
+//   没划掉的只有一个：资料上没印答案时 answer 就用它（adoptHandAnswers）；印了、又和它不一样的，记疑点、先按印的。
+//   没划掉的有两个以上又不一样（handwrittenUnclear）：看不出哪个算数，不采用、记疑点。
 import { AI_BUSY_STATUS, chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
 import { fillOptionsFromSource, handFromSource } from './import-options.js';
-import { stripMarks, finalHandwriting } from './import-hand.js';
+import { stripMarks, readHandwriting } from './import-hand.js';
 
-export { stripMarks, finalHandwriting };
+export { stripMarks, readHandwriting };
 import { optionLetters } from './import-checks.js';
 
 export const SPLIT_PAGES_PER_CALL = 4;
@@ -142,7 +141,7 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
     '- 参考答案里常有自己的分点和小标题（「一、」「1.」「（1）」「①」），它们是答案的一部分，不是新的题。'
       + '判断是不是下一题：题号接着上一题往下数（上一题是 3，下一题就是 4），而且是在提问或提要求（「简述……」「……有哪些？」「请论述……」）。',
     '- 题目旁边、空格里、括号里手写的答案（不是印的；识别出的文字里标成【手写：…】）写进 handwrittenAnswer，没有写 null；'
-      + '写了又改过的（「【手写：B→A（红笔改）】」）照原样写「B→A（红笔改）」，括号里的颜色也写上；只用红笔写的照原样写「A（红笔）」。'
+      + '一道题有几处手写的，一处一处照原样写、用「；」隔开，标着「（划掉）」的也照写，例如「B（划掉）；A」——哪个算数由划没划掉定，不要替写的人挑。'
       + 'answer 只写印在资料上的答案，手写的不写进 answer。',
     '- 【批注：…】是做题人写的笔记（生词意思之类），不是题目、不是答案，题干、选项里都不要带上它。',
     '- 资料里集中列出的答案（章末、文末的「参考答案」「答案」部分、答案表）不要拆成题，逐题写进顶层的 answerKey：'
@@ -287,8 +286,10 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
       const stem = stemMarks.text;
       // 印的答案里混进了手写：手写的不当资料答案（资料答案出答案时为准，手写的可能是错的）
       const ansMarks = stripMarks(textOrNull(q.answer));
-      const hand = finalHandwriting(
-        (typeof q.handwrittenAnswer === 'string' && q.handwrittenAnswer.trim()) || [...stemMarks.hands, ...ansMarks.hands].pop() || null);
+      // 模型写了 handwrittenAnswer 就按它（它把【手写：…】原样抄进来的也认），没写就用题干、答案里抄进来的那几处
+      const own = stripMarks(typeof q.handwrittenAnswer === 'string' ? q.handwrittenAnswer : '');
+      const ownHands = own.hands.length ? own.hands : own.text.trim() ? [own.text] : [];
+      const hand = readHandwriting(ownHands.length ? ownHands : [...stemMarks.hands, ...ansMarks.hands]);
       let pageNo = Number(q.pageNo);
       if (!pageNos.includes(pageNo)) {
         const found = pageNos.length === 1 ? pageNos : locate(stem);
@@ -299,7 +300,7 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
         }
       }
       prevPage = pageNo;
-      const own = typeof q.doubt === 'string' && q.doubt.trim() ? [q.doubt.trim()] : [];
+      const said = typeof q.doubt === 'string' && q.doubt.trim() ? [q.doubt.trim()] : [];
       qs.push({
         no: Number.isInteger(Number(q.no)) && q.no !== null && q.no !== '' ? Number(q.no) : null,
         questionType: type.code,
@@ -308,10 +309,10 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
         answer: textOrNull(ansMarks.text),
         explanation: textOrNull(stripMarks(textOrNull(q.explanation)).text),
         handwrittenAnswer: hand.answer,
-        handwrittenFrom: hand.from,
-        handwrittenRed: Boolean(hand.answer && hand.red),
+        handwrittenStruck: hand.struck,
+        handwrittenUnclear: hand.unclear,
         pageNo,
-        doubt: [...own, ...doubts].join('；') || null,
+        doubt: [...said, ...doubts].join('；') || null,
       });
     }
     out.push({
@@ -406,18 +407,24 @@ export function applyAnswerKey(sections, entries, { docOf = () => null } = {}) {
 }
 
 /**
- * 书上红笔写的答案当资料答案（用户 2026-12-19："红笔改正的答案直接采用吧"）。
- * 资料上没印答案的题：answer 用红笔的，answerFromRed 标出来给核对页看；
- * 印了答案、又和红笔不一样的：先按印的，记疑点让人看（红笔改的和印的打架，不替人选）。
+ * 书上手写的、没划掉的答案当资料答案（用户 2026-12-19 先说"红笔改正的答案直接采用"，
+ * 2026-12-20 改成"不按颜色，按有没有划掉、涂掉"：没划掉的就是写的人认定的答案）。
+ * 资料上没印答案的题：answer 用手写的，answerFromHand 标出来给核对页看；
+ * 印了答案、又和手写的不一样：先按印的，记疑点让人看（不替人选）；
+ * 没划掉的有两个以上又不一样（handwrittenUnclear）：不采用，记疑点。
  * 入库后和别的资料答案一样：出答案时以它为准、照样「待核」，AI 做出来不一样的进核答案。
  */
-export function adoptRedAnswers(sections) {
+export function adoptHandAnswers(sections) {
   for (const s of sections) {
     for (const q of s.questions) {
-      if (!q.handwrittenRed || !q.handwrittenAnswer) continue;
-      if (!q.answer) { q.answer = q.handwrittenAnswer; q.answerFromRed = true; }
-      else if (!looseSame(q.answer, q.handwrittenAnswer)) {
-        addDoubt(q, `资料上印的答案是「${q.answer}」，书上红笔写的是「${q.handwrittenAnswer}」，不一样（先按印的）`);
+      if (!q.handwrittenAnswer) continue;
+      if (q.handwrittenUnclear) {
+        addDoubt(q, `书上手写了${q.handwrittenAnswer.split(' / ').map((x) => `「${x}」`).join('和')}，都没划掉，看不出哪个算数（没当资料答案用）`);
+      } else if (!q.answer) {
+        q.answer = q.handwrittenAnswer;
+        q.answerFromHand = true;
+      } else if (!looseSame(q.answer, q.handwrittenAnswer)) {
+        addDoubt(q, `资料上印的答案是「${q.answer}」，书上手写（没划掉）的是「${q.handwrittenAnswer}」，不一样（先按印的）`);
       }
     }
   }
@@ -607,11 +614,11 @@ export function splitFailure(e) {
 export function assembleSplit(results, pages, types) {
   const sections = mergeChunks(results.map((r) => r.sections), results.map((r) => r.continuation));
   const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
-  // 书上手写的按原文那一行读（拆题的模型常把「（红笔改）」丢掉）
+  // 书上手写的按原文那几处读（拆题的模型常只抄一处、把「（划掉）」丢掉）
   handFromSource(sections, pages);
   const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey || []), { docOf: (n) => docOfPage.get(n) ?? null });
-  // 印的答案（题后的、答案表里的）都对回去之后，再用红笔写的补没有答案的题
-  adoptRedAnswers(sections);
+  // 印的答案（题后的、答案表里的）都对回去之后，再用手写的（没划掉的）补没有答案的题
+  adoptHandAnswers(sections);
   normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
   // 模型丢了的选项从原文抄回来（lib/import-options.js）
   fillOptionsFromSource(sections, pages, types);

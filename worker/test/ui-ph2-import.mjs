@@ -115,8 +115,9 @@ try {
     // 选三张：第 121 页、第 122 页（第 2 行会出乱码）、一张太小的
     const items = page.locator('[data-testid="import-item"]');
     const files = [
-      // 第 2 题旁边黑笔写着 B（只拿来比）；第 4 题原来写 B、红笔改成 A（用户拍的题书第 177 题那样：红笔的当资料答案用）
-      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2B:hand4BtoA') },
+      // 第 2 题旁边写了 B、C，都没划掉（看不出哪个算数，不采用）；第 4 题写了 B 又划掉、旁边写 A（用户拍的题书第 177 题那样：
+      // 没划掉的 A 当资料答案用。用户 2026-12-20：按划没划掉认，不按笔的颜色）
+      { name: 'p121.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:121:0:hand2BandC:hand4BtoA') },
       { name: 'p122.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:122:0:garble') },
       { name: 'small.jpg', mimeType: 'image/jpeg', buffer: await bookPage(page, 'STUBPAGE:123:0', { w: 600, h: 800 }) },
     ];
@@ -149,14 +150,19 @@ try {
     check(`${label}｜还有可疑处：入库按钮按不了`, await page.locator('[data-testid="review-commit"]').isDisabled(), true);
     const qs1 = page.locator('[data-testid="review-question"]');
     check(`${label}｜第 1 张（第 121 页）的题都列出来了`, await qs1.count(), TRUTH_PAGES.find((p) => p.page === 121).questions.length);
-    check(`${label}｜第 1 张没有可疑处`, await shows(page.locator('[data-testid="review-clean"]')), true);
     const hw = page.locator('[data-testid="review-handwritten"]');
     const hwText = (await hw.allInnerTexts()).join(' | ');
-    check(`${label}｜黑笔写的只拿来比、红笔改的写明原来是 B、已经当资料答案用了`,
-      `${await hw.count()}/${await shows(hw.first())}/${hwText.includes('书上手写的：B（只拿来比对，不采用）')}/${hwText.includes('书上红笔写的：A（原来写的 B，后来改成 A），已经当资料答案用了')}`,
+    check(`${label}｜两个都没划的写明没采用；划掉了 B 的写明用的是没划掉的 A`,
+      `${await hw.count()}/${await shows(hw.first())}/${hwText.includes('书上手写了 B / C，都没划掉，看不出哪个算数——没当资料答案用')}/${hwText.includes('书上手写的：A（划掉了 B），已经当资料答案用了')}`,
       '2/true/true/true');
-    const q4 = qs1.filter({ has: page.locator('[data-testid="review-handwritten"]', { hasText: '红笔' }) });
-    check(`${label}｜红笔改的那道，资料答案框里就是 A`, await q4.locator('[data-testid="review-answer"]').inputValue(), 'A');
+    const q4 = qs1.filter({ has: page.locator('[data-testid="review-handwritten"]', { hasText: '划掉了 B' }) });
+    check(`${label}｜划掉了 B 的那道，资料答案框里就是 A`, await q4.locator('[data-testid="review-answer"]').inputValue(), 'A');
+    // 第 2 题看不出哪个算数：第 1 张只有这一处可疑，就标在那道题上；看过了点「没问题」
+    const q2Issue = qs1.locator('[data-testid="review-issue"]', { hasText: '都没划掉' });
+    check(`${label}｜第 1 张只有一处可疑：第 2 题手写了「B」和「C」、都没划掉`,
+      `${await shows(q2Issue)}/${await page.locator('[data-testid="review-page"] [data-testid="review-issue"]').count()}/${/「B」和「C」/.test(await q2Issue.innerText())}`, 'true/1/true');
+    await q2Issue.locator('[data-testid="review-issue-ok"]').click();
+    check(`${label}｜点了「没问题」：第 1 张没有可疑处了`, await shows(page.locator('[data-testid="review-clean"]')), true);
 
     // 改一道题的题干。保存那一下网络断了一次（浏览器报 Failed to fetch）：自动重发，照样存上
     //（2026-12，用户："有的时候保存 Failed to fetch"）
@@ -187,12 +193,12 @@ try {
     await done.locator('a').click();
     check(`${label}｜点过去是这一章的校对页`, await page.waitForURL(/\/admin\/bank\/pubeng-imp/, { timeout: 10000 }).then(() => true).catch(() => false), true);
 
-    // ---- 第三期 D：核答案。第 121 页第 2 题书上黑笔写 B，替身出的答案一律是 A → 只有这一道有疑点
-    //（第 4 题红笔的 A 当了资料答案，和 AI 的一样，不算疑点） ----
+    // ---- 第三期 D：核答案。第 121 页第 2 题书上手写了 B、C（都没划），替身出的答案一律是 A → 只有这一道有疑点
+    //（第 4 题没划掉的 A 当了资料答案，和 AI 的一样，不算疑点） ----
     await page.locator('[data-testid="bank-answers-link"]').click();
     const card = page.locator('[data-testid="answers-card"]');
     check(`${label}｜核答案：一题一屏，有疑点的只有 1 题`, (await shows(card)) && /有疑点 1 题/.test(await page.locator('[data-testid="answers-head"]').innerText()), true);
-    check(`${label}｜疑点说清书上手写 B、AI 答 A`, /「B」.*「A」/.test(await page.locator('[data-testid="answers-reason"]').first().innerText()), true);
+    check(`${label}｜疑点说清书上手写 B / C、AI 答 A`, /「B \/ C」.*「A」/.test(await page.locator('[data-testid="answers-reason"]').first().innerText()), true);
     check(`${label}｜AI 的答案大字显示`, (await page.locator('[data-testid="answers-ai"]').innerText()).trim(), 'A');
     const okBtn = page.locator('[data-testid="answers-ok"]');
     const box = await okBtn.boundingBox();

@@ -235,7 +235,7 @@ function stubSplit(prompt) {
       const m = ln.match(/^(\d+)\.\s+(.*)$/);
       if (m) {
         const pic = m[2].includes('[图]');
-        // 题号行末尾识别时标的【手写：…】：照抄进 handwrittenAnswer（改过的「B→A（红笔改）」也原样抄），
+        // 题号行末尾识别时标的【手写：…】：只照抄第一处进 handwrittenAnswer（划掉的「B（划掉）」也原样抄），
         // 题干里也不去掉——照一个偷懒的模型，由 Worker 收拾（validateSplit）
         const hw = m[2].match(/【手写：([^】]*)】/);
         questions.push({ no: Number(m[1]), questionType: 'single_choice', stem: m[2].replace(/\s*\[图\]/g, ''), options: [], answer: null, explanation: null,
@@ -293,8 +293,9 @@ const server = http.createServer((req, res) => {
       //   STUBPAGE:<转写稿页码>:<改掉的小写字母数>[:garble][:bad]
       //     garble → 第一遍在第 2 行插一个 □（体检命中、会再识别一遍；第二遍不插，两次不一致）
       //     bad    → 识别出的文字里带 STUBSPLITBAD，拆题那一步回一个形状不对的结果
-      //     hand<题号><答案>[to<改成的>] → 那道题的题号行末尾加「【手写：答案】」（改过的「【手写：B→A（红笔改）】」），
-      //                    照识别提示词的写法；拆题时原样抄进 handwrittenAnswer
+      //     hand<题号><答案>[to<改成的>|and<另一个>] → 那道题的题号行末尾加「【手写：答案】」，照识别提示词的写法：
+      //                    to：原来的划掉了「【手写：B（划掉）】【手写：A】」；and：两个都没划「【手写：B】【手写：C】」。
+      //                    拆题时只抄第一处进 handwrittenAnswer（偷懒的模型），由 Worker 按原文读全
       //     note<题号>     → 那道题选项 A 后面加「【批注：生词意思】」（做题人的笔记），拆题时照抄进选项
       //   STUBFAIL → 这一页识别失败（500）
       const img = (b.messages || []).flatMap((m) => (Array.isArray(m.content) ? m.content : []))
@@ -340,11 +341,12 @@ const server = http.createServer((req, res) => {
       if (flags.includes('bad')) lines.push('STUBSPLITBAD');
       // hand<题号><答案>：书上这道题旁边有手写答案（第三期 D：拆题时读出来，出完 AI 答案后拿去比）
       for (const f of flags) {
-        const h = f.match(/^hand(\d+)([A-Z]+)(?:to([A-Z]+))?$/);
+        const h = f.match(/^hand(\d+)([A-Z]+)(?:(to|and)([A-Z]+))?$/);
         const n = f.match(/^note(\d+)$/);
         const at = (no) => lines.findIndex((l) => l.startsWith(`${no}. `));
         if (h) {
-          const mark = h[3] ? `【手写：${h[2]}→${h[3]}（红笔改）】` : `【手写：${h[2]}】`;
+          const mark = h[3] === 'to' ? `【手写：${h[2]}（划掉）】【手写：${h[4]}】`
+            : h[3] === 'and' ? `【手写：${h[2]}】【手写：${h[4]}】` : `【手写：${h[2]}】`;
           if (at(h[1]) >= 0) lines[at(h[1])] += `  ${mark}`; else lines.push(mark);
         }
         if (n && at(n[1]) >= 0) lines[at(n[1]) + 1] = lines[at(n[1]) + 1].replace(/^(A\)\s*.+?)(\s{2,}B\))/, '$1 【批注：生词意思】$2');

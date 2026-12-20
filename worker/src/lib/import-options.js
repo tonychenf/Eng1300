@@ -8,7 +8,7 @@
 // 「选项不齐」照样报出来让人看。拆题合并时自动跑一遍（assembleSplit），已经在核对的草稿由核对页的按钮再跑一遍。
 import { QUESTION_START } from '../import/doc-text.js';
 import { optionLetters } from './import-checks.js';
-import { finalHandwriting } from './import-hand.js';
+import { readHandwriting } from './import-hand.js';
 
 const LETTERS = 'ABCDEFGH';
 const FULL = 'ＡＢＣＤＥＦＧＨ';
@@ -257,10 +257,10 @@ function sourceLocator(pages) {
 const HAND_MARK = /【\s*手写\s*[:：]?\s*([^】\n]*)】/g;
 
 /**
- * 书上手写的答案按原文读（2026-12-19）。识别时手写的标成「【手写：…】」写在题号那一行末尾（有时写在选项那几行后面）；
- * 拆题的模型转述时常把括号里的颜色丢掉（「B→A（红笔改）」写成「B→A」），甚至整个不写——
- * 而红笔写的要当资料答案采用（adoptRedAnswers），颜色不能丢。所以按题干在原文里找到这道题，
- * 读它到下一题之前的【手写：…】：有就以原文为准（模型写的不一样也按原文），几处的取最后一处（改过的、红笔的在后）；没有就不动。
+ * 书上手写的答案按原文读（2026-12-19）。识别时手写的一处一个「【手写：…】」写在题号那一行末尾（有时写在选项那几行后面），
+ * 划掉的注「（划掉）」。拆题的模型转述时常只抄一处、把「（划掉）」丢掉，甚至整个不写——
+ * 而没划掉的那个要当资料答案采用（adoptHandAnswers），哪个划掉了不能丢。所以按题干在原文里找到这道题，
+ * 读它到下一题之前的全部【手写：…】（readHandwriting）：有就以原文为准（模型写的不一样也按原文）；没有就不动。
  * @returns 按原文改了的题数
  */
 export function handFromSource(sections, pages) {
@@ -278,12 +278,12 @@ export function handFromSource(sections, pages) {
         if (QUESTION_START.test(text.slice(end + 1, eol))) break;
         end = eol;
       }
-      const marks = [...text.slice(hit.pos, end).matchAll(HAND_MARK)].map((m) => finalHandwriting(m[1])).filter((h) => h.answer);
-      if (!marks.length) continue;
-      const h = marks[marks.length - 1];
+      const bodies = [...text.slice(hit.pos, end).matchAll(HAND_MARK)].map((m) => m[1]).filter((b) => b.trim());
+      if (!bodies.length) continue;
+      const h = readHandwriting(bodies);
       q.handwrittenAnswer = h.answer;
-      q.handwrittenFrom = h.from;
-      q.handwrittenRed = h.red;
+      q.handwrittenStruck = h.struck;
+      q.handwrittenUnclear = h.unclear;
       changed++;
     }
   }

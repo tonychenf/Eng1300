@@ -541,6 +541,17 @@ function IssueLine({ issue, busy, onOk }) {
   );
 }
 
+/** 核对页上"书上手写的"那一行：写的是什么、划掉了什么、用没用上（拆题时定的，lib/import-split.js 的 adoptHandAnswers）。 */
+function handwritingLine(q) {
+  const struck = q.handwrittenStruck ?? q.handwrittenFrom ?? null;   // handwrittenFrom：2026-12-19 那一版拆的草稿
+  if (!q.handwrittenAnswer) return `书上手写的 ${struck} 都划掉了，没有可用的手写答案`;
+  if (q.handwrittenUnclear) return `书上手写了 ${q.handwrittenAnswer}，都没划掉，看不出哪个算数——没当资料答案用`;
+  const head = `书上手写的：${q.handwrittenAnswer}${struck ? `（划掉了 ${struck}）` : ''}`;
+  if (q.answerFromHand || q.answerFromRed) return `${head}，已经当资料答案用了`;
+  if (!q.answer) return `${head}（没当资料答案用）`;
+  return q.answer === q.handwrittenAnswer ? `${head}，和资料上印的一样` : `${head}（资料上印着答案，先按印的）`;
+}
+
 function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve }) {
   const [no, setNo] = useState(q.no ?? '');
   const [type, setType] = useState(q.questionType);
@@ -582,14 +593,9 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
             placeholder="资料上的参考答案（没有就空着，交给 AI）" onChange={(e) => setAns(e.target.value)} data-testid="review-answer" />
         </div>
       )}
-      {/* 书上手写的答案：红笔写的当资料答案用（用户 2026-12-19："红笔改正的答案直接采用吧"），黑笔的只拿来比 */}
-      {q.handwrittenAnswer ? (
-        <div className="tiny muted" data-testid="review-handwritten">
-          {q.handwrittenRed ? '书上红笔写的' : '书上手写的'}：{q.handwrittenAnswer}
-          {q.handwrittenFrom ? `（原来写的 ${q.handwrittenFrom}，后来改成 ${q.handwrittenAnswer}）` : ''}
-          {!q.handwrittenRed ? '（只拿来比对，不采用）'
-            : q.answer === q.handwrittenAnswer ? '，已经当资料答案用了' : '（资料上印着答案，先按印的）'}
-        </div>
+      {/* 书上手写的答案：没划掉的那个当资料答案用，划掉的不算（用户 2026-12-20：按划没划掉认，不按笔的颜色） */}
+      {q.handwrittenAnswer || q.handwrittenStruck ? (
+        <div className="tiny muted" data-testid="review-handwritten">{handwritingLine(q)}</div>
       ) : null}
       {expl || q.explanation ? (
         <textarea className="input" rows={2} aria-label="资料上的解析" placeholder="资料上的解析（没有就空着）" value={expl}
