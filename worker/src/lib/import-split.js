@@ -26,6 +26,7 @@ import { AI_BUSY_STATUS, chat, costOf } from './ai.js';
 import { kindName, QUESTION_START } from '../import/doc-text.js';
 import { fillOptionsFromSource, handFromSource } from './import-options.js';
 import { stripMarks, readHandwriting } from './import-hand.js';
+import { essayFromSource } from './import-essay.js';
 
 export { stripMarks, readHandwriting };
 import { optionLetters } from './import-checks.js';
@@ -138,8 +139,13 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
     '- 名词解释写成「1. 术语：解释」「1. 术语」下一行接解释的，术语写进 stem，解释照抄进 answer。',
     '- 名词解释、简答、论述这类题，题目后面紧跟着、到下一题开始之前的整段文字就是资料给的参考答案（前面没写「答」「答案」也是），'
       + '整段照抄进 answer、保留换行，不要拆成题，也不要混进题干。',
-    '- 参考答案里常有自己的分点和小标题（「一、」「1.」「（1）」「①」），它们是答案的一部分，不是新的题。'
-      + '判断是不是下一题：题号接着上一题往下数（上一题是 3，下一题就是 4），而且是在提问或提要求（「简述……」「……有哪些？」「请论述……」）。',
+    '- 参考答案里常有自己的分点和小标题（「一、」「1.」「（1）」「①」），哪怕和题号长得一样'
+      + '（题是「2. 简述……及其条件。」，答案里又有「1.外部条件：……」「2.内部条件」），它们也是答案的一部分，不是新的题。'
+      + '判断是不是下一题，几样一起看：题目在提问或提要求（「简述……」「……有哪些？」「请论述……」「举例说明……」），答案是在陈述；'
+      + '题号接着上一题往下数（上一题是 3，下一题就是 4）；行末标着【加粗】（Word 里整行加粗，题目常加粗、答案不加粗）；'
+      + '前面隔着空行（题和题之间常空一行，题目和它的答案之间不空行；选择题的选项和后面的「答：B」之间空一行，那还是这道题的答案）。'
+      + '先看清这一段哪部分是题、哪部分是答案、题和题在哪分开，再拆。',
+    '- 【加粗】只是格式记号，题干、答案里都不要带上它。',
     '- 题目旁边、空格里、括号里手写的答案（不是印的；识别出的文字里标成【手写：…】）写进 handwrittenAnswer，没有写 null；'
       + '一道题有几处手写的，一处一处照原样写、用「；」隔开，标着「（划掉）」的也照写，例如「B（划掉）；A」——哪个算数由划没划掉定，不要替写的人挑。'
       + 'answer 只写印在资料上的答案，手写的不写进 answer。',
@@ -317,7 +323,7 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
     }
     out.push({
       type: String(s.type || '').trim() || '未分类',
-      title: typeof s.title === 'string' ? s.title.trim() : '',
+      title: typeof s.title === 'string' ? stripMarks(s.title).text.trim() : '',
       passage: textOrNull(stripMarks(typeof s.passage === 'string' ? s.passage : null).text) ? stripMarks(s.passage).text : null,
       printedCount: Number.isInteger(Number(s.printedCount)) && s.printedCount !== null && s.printedCount !== '' ? Number(s.printedCount) : null,
       continues: s.continues === true,
@@ -347,13 +353,14 @@ export function validateSplit(data, { typeCodes, pageNos, types = null, pageText
 function validateContinuation(c) {
   if (c == null) return null;
   if (typeof c === 'string') {
-    const answer = textOrNull(c);
+    const answer = textOrNull(stripMarks(textOrNull(c)).text);
     return answer ? { stem: null, options: null, answer, explanation: null, loose: true } : null;
   }
   if (typeof c !== 'object' || Array.isArray(c)) throw bad('split_bad_shape', `continuation 不是对象（收到 ${Array.isArray(c) ? '数组' : typeof c}）`);
   const opt = normalizeOptions(c.options);
   if (opt.bad) throw bad('split_bad_shape', 'continuation 的 options 写法认不出来');
-  const out = { stem: textOrNull(c.stem), options: opt.options, answer: textOrNull(c.answer), explanation: textOrNull(c.explanation) };
+  const clean = (v) => textOrNull(stripMarks(textOrNull(v)).text);
+  const out = { stem: clean(c.stem), options: opt.options, answer: clean(c.answer), explanation: clean(c.explanation) };
   return Object.values(out).some((v) => v != null) ? out : null;
 }
 
@@ -613,6 +620,8 @@ export function splitFailure(e) {
  */
 export function assembleSplit(results, pages, types) {
   const sections = mergeChunks(results.map((r) => r.sections), results.map((r) => r.continuation));
+  // 问答题答案里的分点被拆成了题的，按原文并回那道题的答案（lib/import-essay.js）。排在对答案表之前：片段的题号会撞上真题号
+  essayFromSource(sections, pages, types);
   const docOfPage = new Map(pages.map((p) => [p.pageNo, p.source ? `${p.source.kind}:${p.source.filename}` : '照片']));
   // 书上手写的按原文那几处读（拆题的模型常只抄一处、把「（划掉）」丢掉）
   handFromSource(sections, pages);

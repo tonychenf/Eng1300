@@ -267,9 +267,19 @@ console.log('== 拆题的输出量、跨段接着写的答案（2026-12，用户
   check('后一次调用的提示带着前一段的尾巴，要 continuation；第一次调用不提',
     [pr('上一段最后一行XYZ').includes('上一段最后一行XYZ'), pr('上一段最后一行XYZ').includes('"continuation":null'), pr(null).includes('continuation')], [true, true, false]);
   check('提示讲了：题后没写「答案」的参考答案也是答案；答案里的分点不是新题；名词解释冒号后是答案',
-    ['前面没写「答」「答案」也是', '它们是答案的一部分，不是新的题', '解释照抄进 answer'].map((k) => pr(null).includes(k)), [true, true, true]);
+    ['前面没写「答」「答案」也是', '它们也是答案的一部分，不是新的题', '解释照抄进 answer'].map((k) => pr(null).includes(k)), [true, true, true]);
+  // 2026-12-20 用户："只有提要求的那一句才是问题，后面都是答案"——哪句是题几样一起看：提问、加粗、空行
+  check('提示讲了：哪句是题要几样一起看（提问还是陈述、【加粗】、前面隔着空行），【加粗】不抄进题干',
+    ['答案是在陈述', '行末标着【加粗】', '前面隔着空行', '先看清这一段哪部分是题、哪部分是答案', '【加粗】只是格式记号'].map((k) => pr(null).includes(k)), [true, true, true, true, true]);
 
   const vq = { no: 1, questionType: 'short_answer', stem: 's', pageNo: 2 };
+  {
+    const r = validateSplit({ sections: [{ type: '简答题', title: '三、简答题 【加粗】', questions: [{ ...vq, stem: '简述甲。 【加粗】', answer: '答甲 【加粗】' }] }],
+      continuation: { answer: '接着写的 【加粗】' } }, { typeCodes: ['short_answer'], pageNos: [2] });
+    const x = r.sections[0].questions[0];
+    check('模型抄进题干、答案、大题标题、接续里的【加粗】都去掉，不当手写', [x.stem, x.answer, r.sections[0].title, r.continuation.answer, x.handwrittenAnswer],
+      ['简述甲。', '答甲', '三、简答题', '接着写的', null]);
+  }
   const cont = (c) => { try { return validateSplit({ sections: [{ questions: [vq] }], continuation: c }, { typeCodes: ['short_answer'], pageNos: [2] }).continuation; } catch (e) { return e.code; } };
   check('continuation：null、全空 → 没有；答案 → 收下；直接写成一段字的当答案收下（标 loose）；数组、选项认不出 → 形状不对（整批重试）',
     [cont(null), cont({ answer: null, stem: '…' }), cont({ answer: '乙' }), cont('乙'), cont(['乙']), cont({ options: 'C' })],

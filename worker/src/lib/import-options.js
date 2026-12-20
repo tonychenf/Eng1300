@@ -28,7 +28,7 @@ const KEY_LEN = 10;
  * 去掉空白、全角字母数字标点换成半角、弯引号换成直引号后的串，和每个字在原文里的位置。
  * 不用 NFKC：一页两三千字逐字 normalize 太费 CPU（Worker 免费档一次 10ms），要统一的只有全角 ASCII 这一段
  */
-function squashMap(text) {
+export function squashMap(text) {
   let s = '';
   const at = [];
   for (let i = 0; i < text.length; i++) {
@@ -107,8 +107,8 @@ export function optionsAfter(text, pos) {
   return best;
 }
 
-// 识别时标出来的手写、批注（IMPORT_OCR_PROMPT），以前替身写的「【手写】2=B」也算
-const MARK = /【\s*(?:手写|批注)[^】\n]*】(?:\s*\d+\s*=\s*\S+)?/g;
+// 识别时标出来的手写、批注（IMPORT_OCR_PROMPT），以前替身写的「【手写】2=B」也算；Word 里整段加粗标的【加粗】
+const MARK = /【\s*(?:手写|批注)[^】\n]*】(?:\s*\d+\s*=\s*\S+)?|【\s*加粗\s*】/g;
 const LABEL = new RegExp(`(?<=^|[\\s)）])[(（]?([${LETTERS}${FULL}])\\s*[.．、:：)）]`, 'gmu');
 
 /** 区域里所有像选项标号的地方，按出现先后 */
@@ -178,7 +178,7 @@ function render(region, segs) {
   }
   return options;
 }
-const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
+export const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
 
 /** 选项是不是齐的：至少两个，标号从 A 起挨着、不缺不重 */
 export function optionsComplete(options) {
@@ -230,7 +230,7 @@ export function fillOptionsFromSource(sections, pages, types) {
  * 找不到再看前后一页（一批几页时模型偶尔写错页号）。
  * @returns { ordered: 按页序的页, find(q) → { i: 第几页, pos: 题干在那页原文里的下标 } | null }
  */
-function sourceLocator(pages) {
+export function sourceLocator(pages) {
   const ordered = [...pages].filter((p) => p && typeof p.text === 'string').sort((a, b) => a.pageNo - b.pageNo);
   const idx = new Map(ordered.map((p, i) => [p.pageNo, i]));
   const maps = new Map();

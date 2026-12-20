@@ -177,6 +177,49 @@ try {
     await page.unroute('**/api/admin/import/jobs/*/questions/*', dropOnce);
     check(`${label}｜改过的字还在`, await qs1.first().locator('[data-testid="review-stem"]').inputValue(), '改过的题干 ____ 。');
 
+    // 删题只打标记（用户 2026-12-20）：点「删掉这道」不弹确认、题还在、变灰、能撤销；勾选几道一起标；入库时才真的删
+    // 标第 1 张的最后两道（第 16、17 题）：后面核答案用到的是第 2–7 题
+    const dialogs = [];
+    const onDialog = (d) => { dialogs.push(d.message()); };   // 第 88 行那个统一点「确定」，这里只记下弹了什么
+    page.on('dialog', onDialog);
+    const n1 = TRUTH_PAGES.find((p) => p.page === 121).questions.length;
+    const qA = qs1.nth(n1 - 2), qB = qs1.nth(n1 - 1);
+    const total = page.locator('[data-testid="review-marked-total"]');
+    await qB.locator('[data-testid="review-delete"]').click();
+    check(`${label}｜点「删掉这道」：没弹确认、题还在、标成"已标记删除"、顶上记 1 道`,
+      `${await shows(qB.locator('text=已标记删除，入库时删掉'))}/${dialogs.length}/${await qs1.count()}/${await qB.getAttribute('data-marked')}/${(await total.innerText()).includes('已标记删除 1 道')}`,
+      `true/0/${n1}/1/true`);
+    await qB.locator('[data-testid="review-undelete"]').click();
+    check(`${label}｜点「撤销」：变回原样、顶上的计数没了`,
+      `${await shows(qB.locator('[data-testid="review-stem"]'))}/${await qB.getAttribute('data-marked')}/${await total.count()}`, 'true/null/0');
+    // 全选这一页 → 勾上的是这一页全部；取消勾选
+    const picked = page.locator('[data-testid="review-picked"]');
+    await page.locator('[data-testid="review-pick-page"]').check();
+    check(`${label}｜全选这一页：勾上 ${n1} 道`, (await picked.innerText()).trim(), `已勾选 ${n1} 道`);
+    await page.locator('[data-testid="review-batch"] button', { hasText: '取消勾选' }).click();
+    check(`${label}｜取消勾选：一道都没勾`, `${(await picked.innerText()).includes('已勾选')}/${await page.locator('[data-testid="review-pick"]:checked').count()}`, 'false/0');
+    // 勾两道 → 一起标记删除
+    await qA.locator('[data-testid="review-pick"]').check();
+    await qB.locator('[data-testid="review-pick"]').check();
+    check(`${label}｜勾了两道`, (await picked.innerText()).trim(), '已勾选 2 道');
+    await page.locator('[data-testid="review-delete-picked"]').click();
+    check(`${label}｜「删除勾选的」：两道都标上了，还是没弹确认`,
+      `${await shows(total.filter({ hasText: '已标记删除 2 道' }))}/${await qA.getAttribute('data-marked')}/${await qB.getAttribute('data-marked')}/${dialogs.length}/${(await picked.innerText()).includes('已勾选')}`,
+      'true/1/1/0/false');
+    // 刷新页面标记还在（存在服务端，不在页面上）
+    await page.reload({ waitUntil: 'networkidle' });
+    check(`${label}｜刷新之后标记还在`, await shows(page.locator('[data-testid="review-marked-total"]', { hasText: '已标记删除 2 道' })), true);
+    await qA.locator('[data-testid="review-undelete"]').click();
+    check(`${label}｜撤销其中一道：剩 1 道`, await shows(total.filter({ hasText: '已标记删除 1 道' })), true);
+
+    // 「这页没问题」点完跳下一页（用户 2026-12-20：以前点了看不出变化）
+    const pageOk = page.locator('[data-testid="review-page-ok"]');
+    check(`${label}｜不是最后一页：按钮写着"看下一页"`, (await pageOk.innerText()).trim(), '这页没问题，看下一页');
+    await pageOk.click();
+    check(`${label}｜点完跳到第 2 张`,
+      `${await shows(page.locator('[data-testid="review-head"]', { hasText: '第 2/2 张' }))}/${/^第 2 张/.test(await page.locator('[data-testid="review-page-title"]').innerText())}`, 'true/true');
+    check(`${label}｜最后一页：按钮只写"这页没问题"`, (await pageOk.innerText()).trim(), '这页没问题');
+
     // 只看有可疑处的页 → 第 2 张（乱码、两次识别不一致）
     await page.locator('[data-testid="review-only-issues"]').check();
     check(`${label}｜只看有可疑处的页：跳到第 2 张`, await shows(page.locator('[data-testid="review-head"]', { hasText: '第 2/2 张' })), true);
@@ -184,12 +227,18 @@ try {
     await page.locator('[data-testid="review-page-ok"]').click();
     check(`${label}｜这页没问题 → 可疑处清零、可以入库`,
       (await shows(page.locator('[data-testid="review-head"]', { hasText: '还剩 0 处可疑' }))) && await page.locator('[data-testid="review-commit"]').isEnabled(), true);
+    check(`${label}｜最后一页点完留在原地，说都看完了、入库时删掉标记的 1 道`,
+      `${(await page.locator('[data-testid="review-all-done"]').innerText()).trim()}/${(await page.locator('[data-testid="review-commit"]').innerText()).trim()}`,
+      '都看完了，可以入库（入库时删掉标记的 1 道）。/入库（删掉标记的 1 道）');
     if (width === 390) check('手机｜核对页没有横向滚动', await noOverflow(page), true);
 
     await page.click('[data-testid="review-commit"]');
     const done = page.locator('[data-testid="import-done"]');
     check(`${label}｜入库了，给出去校对页的链接`, await shows(done, 20000), true);
-    check(`${label}｜入库 ${N} 道题、AI 接着出了答案`, await shows(page.locator(`text=/已入库 ${N} 道题；AI 生成了 ${N} \\/ ${N} 道/`), 20000), true);
+    page.off('dialog', onDialog);
+    check(`${label}｜入库前确认一次要删几道`, dialogs.join(' | '), '入库时会删掉标记的 1 道题，删了就找不回来了。继续吗？');
+    const NC = N - 1;   // 标记删除的那道入库时删掉了
+    check(`${label}｜入库 ${NC} 道题（删掉了标记的 1 道）、AI 接着出了答案`, await shows(page.locator(`text=/已入库 ${NC} 道题（删掉了标记的 1 道）；AI 生成了 ${NC} \\/ ${NC} 道/`), 20000), true);
     await done.locator('a').click();
     check(`${label}｜点过去是这一章的校对页`, await page.waitForURL(/\/admin\/bank\/pubeng-imp/, { timeout: 10000 }).then(() => true).catch(() => false), true);
 
@@ -218,16 +267,16 @@ try {
 
     const rest = page.locator('[data-testid="answers-rest"]');
     const restN = Number((await rest.innerText()).match(/其余 (\d+) 题/)?.[1]);
-    check(`${label}｜其余没有疑点的折成一行（${N} 题减去确认过的 6 道）`, restN, N - 6);
+    check(`${label}｜其余没有疑点的折成一行（${NC} 题减去确认过的 6 道）`, restN, NC - 6);
     await page.locator('[data-testid="answers-confirm-rest"]').click();
     // 提示先出来、数据随后重读：等"其余"那一行没了再看顶上的计数
     const restGone = await rest.waitFor({ state: 'detached', timeout: 15000 }).then(() => true).catch(() => false);
-    check(`${label}｜整组确认 → 全部确认`, (await shows(page.locator(`text=整组确认了 ${N - 6} 题`))) && restGone && /已确认 (\d+) \/ 共 \1 题/.test(await page.locator('[data-testid="answers-head"]').innerText()), true);
+    check(`${label}｜整组确认 → 全部确认`, (await shows(page.locator(`text=整组确认了 ${NC - 6} 题`))) && restGone && /已确认 (\d+) \/ 共 \1 题/.test(await page.locator('[data-testid="answers-head"]').innerText()), true);
 
     const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.locator('[data-testid="answers-checklist"]').click()]);
     const md = await dl.createReadStream().then(async (st) => { let t = ''; for await (const c of st) t += c; return t; });
     if (!/\.md$/.test(dl.suggestedFilename())) console.log(`    （下载的文件名：${dl.suggestedFilename()}）`);
-    check(`${label}｜下载核对单：Markdown、每题一行`, `${/\.md$/.test(dl.suggestedFilename())}/${md.startsWith('# 答案核对单')}/${md.split('\n').filter((l) => /^\| (?!题 |---)/.test(l)).length}`, `true/true/${N}`);
+    check(`${label}｜下载核对单：Markdown、每题一行`, `${/\.md$/.test(dl.suggestedFilename())}/${md.startsWith('# 答案核对单')}/${md.split('\n').filter((l) => /^\| (?!题 |---)/.test(l)).length}`, `true/true/${NC}`);
 
     // ---- Word / Excel（2026-12）：只在 PC 宽度走一遍。读成文字、不用识别，资料上的答案读进核对页，入库后按资料出答案 ----
     if (width === 1280) {
@@ -274,6 +323,15 @@ try {
       check('PC｜第 2 段是 Excel，答案列读进来了（Word 的答案表没串过来）',
         `${/Excel.*「选择题\.xlsx」/.test(await page.locator('[data-testid="review-page-title"]').innerText())}/${(await dq.locator('[data-testid="review-answer"]').evaluateAll((els) => els.map((e) => e.value))).join(',')}`,
         `true/${XLSX_ANS.join(',')}`);
+      // 最后一段点「这页没问题」，可疑处在第 1 段：留在原地、说还剩几处，「去第一处可疑」回到第 1 段
+      const leftN = Number((await page.locator('[data-testid="review-head"]').innerText()).match(/还剩 (\d+) 处可疑/)?.[1]);
+      await page.locator('[data-testid="review-page-ok"]').click();
+      const allDone = page.locator('[data-testid="review-all-done"]');
+      check('PC｜最后一段点完：留在第 2 段，说还有几处可疑没处理',
+        `${leftN > 0}/${await shows(allDone)}/${/^第 2 段/.test(await page.locator('[data-testid="review-page-title"]').innerText())}/${(await allDone.innerText()).includes(`还有 ${leftN} 处可疑没处理`)}`, 'true/true/true/true');
+      await page.locator('[data-testid="review-goto-issue"]').click();
+      check('PC｜「去第一处可疑」→ 回到第 1 段，提示收起',
+        `${await shows(page.locator('[data-testid="review-head"]', { hasText: '第 1/2 段' }))}/${await allDone.count()}`, 'true/0');
       // 带图的那道标了可疑（要看图）：只看有可疑处的页 → 这页没问题 → 入库
       await page.locator('[data-testid="review-only-issues"]').check();
       check('PC｜带图的题标成可疑（要看图）', await shows(page.locator('[data-testid="review-issue"]', { hasText: '要看图' })), true);
@@ -296,12 +354,17 @@ try {
         el.addEventListener('change', () => { window.__picked.push(...[...el.files].map((f) => f.name)); }, { capture: true });
       });
       await page.setInputFiles('[data-testid="import-files"]', { name: '段落翻译.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        buffer: Buffer.from(makeDocx(['一、段落翻译', '【paragraph_translate】1. 把下面这段话译成英文。', ...LONG_ANS])) });
+        buffer: Buffer.from(makeDocx(['一、段落翻译', { text: '【paragraph_translate】1. 把下面这段话译成英文。', bold: true }, ...LONG_ANS])) });
       check('PC｜段落翻译的 Word 进了选择框', await page.evaluate(() => window.__picked.join(',')), '段落翻译.docx');
       await page.locator('[data-testid="import-start"]').click();
       await page.waitForURL(/\/admin\/import\/imp-/, { timeout: 30000 });
       await tick(page);
       check('PC｜段落翻译拆完、进了核对', await shows(review, 20000), true);
+      // 题目整行加粗：读出来的文字里标着【加粗】交给拆题，给人看的原文里去掉记号、加粗显示（2026-12-20）
+      await page.locator('summary', { hasText: '看这一段的原文' }).click();
+      const src = page.locator('[data-testid="source-text"]');
+      check('PC｜原文里加粗的题目那一行加粗显示，看不到【加粗】记号',
+        `${await shows(src.locator('strong', { hasText: '把下面这段话译成英文' }))}/${(await src.innerText().catch(() => '')).includes('加粗')}`, 'true/false');
       const longBox = page.locator('[data-testid="review-question"]').first().locator('[data-testid="review-answer"]');
       check('PC｜翻译题的资料答案：多行框、看得见、三行都在（换行没被吞掉）',
         `${await shows(longBox)}/${JSON.stringify(await longBox.evaluate((el) => [el.tagName, el.value, el.rows]))}`,

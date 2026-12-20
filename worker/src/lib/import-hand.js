@@ -10,8 +10,9 @@
 // 拆题（import-split.js）和从原文找回（import-options.js）都要读这套写法，放在这里免得两边互相引用。
 
 // 识别时手写的字标成【手写：…】、批注标成【批注：…】（IMPORT_OCR_PROMPT）。模型拆题时常把它们原样抄进题干、选项、答案：
-// 去掉。题干、答案里标着的手写（写在空格、括号、题号旁的答案），模型没写 handwrittenAnswer 时就拿它当手写答案
-export const MARK = /[ \t]*【\s*(手写|批注)\s*[:：]?\s*([^】\n]*)】/g;
+// 去掉。题干、答案里标着的手写（写在空格、括号、题号旁的答案），模型没写 handwrittenAnswer 时就拿它当手写答案。
+// Word 里整段加粗的行末尾标的【加粗】（import/doc-text.js）也一样去掉
+export const MARK = /[ \t]*【\s*(?:(手写|批注)\s*[:：]?\s*([^】\n]*)|加粗\s*)】/g;
 export function stripMarks(text) {
   if (typeof text !== 'string') return { text, hands: [] };
   const hands = [];

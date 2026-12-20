@@ -92,7 +92,7 @@ echo "== 权限 =="
 for spec in "GET /admin/import/jobs" "POST /admin/import/jobs" "GET /admin/import/jobs/x" "PUT /admin/import/jobs/x/pages/1" \
             "POST /admin/import/jobs/x/start" "PATCH /admin/import/jobs/x/questions/q1" "POST /admin/import/jobs/x/issues/resolve" \
             "POST /admin/import/jobs/x/pages/1/ok" "PUT /admin/import/jobs/x/pages/1/retake" "POST /admin/import/jobs/x/commit" \
-            "POST /admin/import/jobs/x/abandon" "POST /admin/import/jobs/x/resplit" "DELETE /admin/import/jobs/x/questions/q1" \
+            "POST /admin/import/jobs/x/abandon" "POST /admin/import/jobs/x/resplit" "POST /admin/import/jobs/x/questions/marks" \
             "POST /admin/import/jobs/x/fill-options"; do
   set -- $spec
   check "学员令牌调 $1 $2 → 403" "$(code -X "$1" "$BASE$2" -H "Authorization: Bearer $STU" -d '{}')" "403"
@@ -547,6 +547,77 @@ check "再点一次什么都不动（断网重发也一样）" \
 A -X POST "$BASE/admin/import/jobs/$OPT/abandon" >/dev/null
 check "不在核对的任务 → 409；没有的任务 → 404" \
   "$(code -X POST "$BASE/admin/import/jobs/$OPT/fill-options" -H "Authorization: Bearer $ADMIN")/$(code -X POST "$BASE/admin/import/jobs/imp-nope/fill-options" -H "Authorization: Bearer $ADMIN")" "409/404"
+
+echo
+echo "== 问答题：答案里的分点被拆成了题，按原文的加粗、空行并回去（2026-12-20）=="
+# 照用户的复习资料：题目整行加粗、题和题之间空行；答案里的「1. 外部条件」「2. 内部条件」长得像题号。
+# 替身照偷懒的模型把分点拆成单独的题、分点下面那几行丢掉。期望从样例现算
+node --input-type=module -e "
+import { documentPages } from './src/import/doc-text.js';
+import { makeDocx } from './test/lib/office-fixtures.mjs';
+import { writeFileSync } from 'node:fs';
+const Q = ['简述奥苏贝尔提出的意义学习及其条件。', '影响自我效能感的因素有哪些？'];
+const ANS = [
+  ['有意义学习的实质是新旧知识建立非任意的、实质性的联系。', '1. 外部条件：学习材料本身具有逻辑意义。', '2. 内部条件', '① 学习者具备有意义学习的心向；', '② 认知结构中具备能够同化新知识的适当知识。'],
+  ['1. 直接经验：成功经验提升自我效能感。', '2. 替代经验：观察水平相近的榜样的成败。'],
+];
+const body = [{ text: '三、简答题', bold: true }, '', { text: '【sentence_translate】1. ' + Q[0], bold: true }, ...ANS[0], '', '',
+  { text: '【sentence_translate】2. ' + Q[1], bold: true }, ...ANS[1]];
+const d = await documentPages('简答.docx', makeDocx(body));
+writeFileSync('$WORK/essay.json', JSON.stringify({ text: d.pages.join('\\n'), pages: d.pages.length, q: Q, a: ANS.map((x) => x.join('\\n')),
+  points: ANS.flat().filter((l) => /^\\d+\\. /.test(l)).length }));
+" || { echo "  拼样例文件失败"; FAIL=$((FAIL+1)); }
+check "（前提）读成 1 段，题目行标了【加粗】、题和题之间留了空行" \
+  "$(jq -r '"\(.pages)/\(.text | test("意义学习及其条件。 【加粗】"))/\(.text | test("适当知识。\n\n"))"' "$WORK/essay.json")" "1/true/true"
+ESS=$(A -X POST "$BASE/admin/import/jobs" -d '{"subjectCode":"pubeng","title":"简答"}' | jq -r '.id')
+code -X PUT "$BASE/admin/import/jobs/$ESS/pages/1" -H "Authorization: Bearer $ADMIN" \
+  -d "$(jq -c '{text: .text, source: {kind: "docx", filename: "简答.docx", part: 1, parts: 1}}' "$WORK/essay.json")" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$ESS/start" -d '{}' >/dev/null
+curl -s -o /dev/null "$STUB/stats?reset=1"
+tick
+A "$BASE/admin/import/jobs/$ESS" > "$WORK/ess.json"
+NPT=$(jq -r '.points' "$WORK/essay.json")
+check "（前提）替身把 $NPT 个分点也拆成了题（一共 $((NPT + 2)) 道）；拆题提示里讲了加粗和空行" \
+  "$(stats | jq -r '.splitLog | last | .questions')/$(curl -s "$STUB/last-prompt" | jq -r '[.prompts[] | select(test("拆成大题和题目"))] | last | (test("意义学习及其条件。 【加粗】") and test("前面隔着空行") and test("【加粗】只是格式记号"))')" "$((NPT + 2))/true"
+check "草稿里只剩 2 道题，就是那两道问答" \
+  "$(jq -r '[.draft.sections[].questions[] | .stem] | join("|")' "$WORK/ess.json")" "$(jq -r '.q | join("|")' "$WORK/essay.json")"
+check "每道的答案按原文并回来了（分点下面那几行也在）" \
+  "$(jq -r '[.draft.sections[].questions[] | .answer] | tojson' "$WORK/ess.json")" "$(jq -r '.a | tojson' "$WORK/essay.json")"
+check "题干、答案里都没有【加粗】；每道题记了一处可疑（说哪几个分点被并了回来）" \
+  "$(jq -r '([.draft.sections[].questions[] | .stem, .answer] | map(test("加粗")) | any)' "$WORK/ess.json")/$(jq -r '[.issues[] | select(.rule == "doubt") | .message] | "\(length)/\(.[0] | test("「1. 外部条件.*「2. 内部条件.*并回"))"' "$WORK/ess.json")" "false/2/true"
+
+echo
+echo "== 核对页删题只打标记，入库时才删；能撤销、能一次标几道（2026-12-20）=="
+# 接着用上面这份简答：两道题各一处可疑。标第 2 道（最后一道，标掉它不会让别的题"跳号"）
+EQ1=$(jq -r '.draft.sections[0].questions[0].id' "$WORK/ess.json")
+EQ2=$(jq -r '.draft.sections[0].questions[1].id' "$WORK/ess.json")
+P0=$(jq -r '.pendingIssues' "$WORK/ess.json")
+Q2N=$(jq -r --arg q "$EQ2" '[.issues[] | select(.qid == $q and (.resolved | not))] | length' "$WORK/ess.json")
+check "（前提）第 2 道有自己的可疑处、两道各是一个 id" "$([ "$Q2N" -gt 0 ] && [ "$EQ1" != "$EQ2" ] && [ "$EQ2" != null ] && echo yes)" "yes"
+mark() { code -X POST "$BASE/admin/import/jobs/$1/questions/marks" -H "Authorization: Bearer $ADMIN" -d "$2"; }
+check "标记删除第 2 道 → 200；题还在草稿里、记进 deleted；它的可疑处不算了" \
+  "$(mark "$ESS" "{\"ids\":[\"$EQ2\"],\"deleted\":true}")/$(A "$BASE/admin/import/jobs/$ESS" | jq -r --arg q "$EQ2" '"\([.draft.sections[].questions[]] | length)/\(.draft.deleted | join(","))/\(.pendingIssues)/\([.issues[] | select(.qid == $q)] | length)"')" \
+  "200/2/$EQ2/$((P0 - Q2N))/0"
+check "同一个请求再发一遍（断网重发）→ 照样 200、还是标着这一道" "$(mark "$ESS" "{\"ids\":[\"$EQ2\",\"$EQ2\"],\"deleted\":true}")/$(jq -r '.deleted | join(",")' "$WORK/last.json")" "200/$EQ2"
+check "撤销 → 200，可疑处回来了、deleted 空了" \
+  "$(mark "$ESS" "{\"ids\":[\"$EQ2\"],\"deleted\":false}")/$(A "$BASE/admin/import/jobs/$ESS" | jq -r '"\(.draft.deleted | length)/\(.pendingIssues)"')" "200/0/$P0"
+check "参数不对 → 400：deleted 不是真假、ids 空、ids 不是字符串、没给 ids" \
+  "$(mark "$ESS" "{\"ids\":[\"$EQ2\"],\"deleted\":\"yes\"}")/$(mark "$ESS" '{"ids":[],"deleted":true}')/$(mark "$ESS" '{"ids":[1],"deleted":true}')/$(mark "$ESS" '{"deleted":true}')" "400/400/400/400"
+check "有一道不存在 → 404，说清是哪道，存在的那道也没标上" \
+  "$(mark "$ESS" "{\"ids\":[\"$EQ1\",\"q-nope\"],\"deleted\":true}")/$(jq -r '"\(.error)/\(.missing | join(","))"' "$WORK/last.json")/$(A "$BASE/admin/import/jobs/$ESS" | jq -r '.draft.deleted | length')" "404/question_not_found/q-nope/0"
+check "一次标两道 → 200；全标了入库 → 422（一道题都不剩）" \
+  "$(mark "$ESS" "{\"ids\":[\"$EQ1\",\"$EQ2\"],\"deleted\":true}")/$(jq -r '.deleted | length' "$WORK/last.json")/$(A "$BASE/admin/import/jobs/$ESS" | jq -r '.pendingIssues')/$(code -X POST "$BASE/admin/import/jobs/$ESS/commit" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '.error' "$WORK/last.json")" \
+  "200/2/0/422/no_questions"
+mark "$ESS" "{\"ids\":[\"$EQ1\"],\"deleted\":false}" >/dev/null
+A -X POST "$BASE/admin/import/jobs/$ESS/issues/resolve" -d "$(A "$BASE/admin/import/jobs/$ESS" | jq -c '{ids: [.issues[] | select(.resolved | not) | .id]}')" >/dev/null
+check "撤销第 1 道、处理完它的可疑处，入库 → 200：只入了第 1 道，回应里说删了 1 道" \
+  "$(code -X POST "$BASE/admin/import/jobs/$ESS/commit" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.questions)/\(.deleted)"' "$WORK/last.json")" "200/1/1"
+EEX=$(jq -r '.examId' "$WORK/last.json")
+check "库里就是第 1 道的题干；审计记下删了几道" \
+  "$(one "SELECT group_concat(stem, '|') FROM questions WHERE exam_id = '$EEX';")/$(one "SELECT json_extract(after_json, '\$.deleted') FROM admin_audit WHERE action = 'import_job.commit' AND target = '$ESS';")" \
+  "$(jq -r '.q[0]' "$WORK/essay.json")/1"
+check "入库之后不能再标 → 409" "$(mark "$ESS" "{\"ids\":[\"$EQ1\"],\"deleted\":true}")" "409"
+A -X DELETE "$BASE/admin/bank/exams/$EEX" >/dev/null
 
 echo
 echo "== 小结: $PASS 通过, $FAIL 失败 =="

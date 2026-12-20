@@ -39,18 +39,29 @@ function attrs(raw) {
 
 /**
  * document.xml → 段落数组。
- * 每项：{ index, text, numId, ilvl, style }
+ * 每项：{ index, text, numId, ilvl, style, images, cell, textChars, boldChars, spaceBefore, spaceAfter }
+ *
+ * textChars / boldChars：正文里不算空白的字数、其中加粗的字数（通用文档导入拿来认"整段加粗"——问答题的题目常是加粗的，
+ * 答案不加粗，2026-12 用户的复习资料）。加粗只认字上直接设的（w:rPr 里的 w:b）和 boldStyles 里的字符样式、段落样式；
+ * 修订前的旧格式（w:rPrChange）、段落标记的格式（w:pPr 里那份 w:rPr）不算。
+ * spaceBefore / spaceAfter：段落上直接写的段前、段后距（单位 twip，"几行"按一行 240 折算），没写是 0。
+ * 这几个字段结构化导入（生化）不看。
  *
  * index 是**正文段落序号**（0 起），会回写进题目的 sourcePara，
  * 人工核对时照着它就能翻回原文（§6.4.3 硬性要求 4）。
  */
-export function parseParagraphs(xml, { math = false } = {}) {
+export function parseParagraphs(xml, { math = false, boldStyles = null } = {}) {
   const paras = [];
   const stack = [];          // 开着的段落，处理表格里嵌套段落的情形
   let inPPr = 0;             // 只认段落自己的 pPr，不认 pPrChange 里那份
   let inDeleted = 0;         // 修订删除的文字不算数
   let textTag = null;        // 正在收集文本的标签名
   let last = 0;
+  let run = null;            // 正在读的 w:r：{ bold: true/false/null（没直接设）, style }
+  let inRPr = 0;             // run 自己的 w:rPr 里
+  let inRPrChange = 0;       // 修订前的旧格式，不算
+  const isBold = (p) => (run && run.bold !== null ? run.bold
+    : !!boldStyles && ((run?.style && boldStyles.has(run.style)) || (p.style && boldStyles.has(p.style))));
   // 表格位置（通用文档导入要把一行的几格拼回一行，2026-12）：每个 w:tr 一个行号，w:tc 是列。
   // 嵌套的表格各自一层，段落记最里面那一层。结构化导入（生化）不看这两个字段。
   const cells = [];
@@ -63,7 +74,14 @@ export function parseParagraphs(xml, { math = false } = {}) {
     if (textTag && stack.length) {
       // 两个标签之间的内容就是文本
       const chunk = xml.slice(last, m.index);
-      if (chunk) stack[stack.length - 1].text += unescapeXml(chunk);
+      if (chunk) {
+        const p = stack[stack.length - 1];
+        const t = unescapeXml(chunk);
+        p.text += t;
+        const n = t.replace(/\s+/g, '').length;
+        p.textChars += n;
+        if (n && textTag === 'w:t' && isBold(p)) p.boldChars += n;
+      }
     }
     last = m.index + whole.length;
 
@@ -80,7 +98,7 @@ export function parseParagraphs(xml, { math = false } = {}) {
       else if (!self) {
         const at = cells[cells.length - 1];
         stack.push({ index: paras.length + stack.length, text: '', numId: null, ilvl: null, style: null,
-          images: 0, cell: at ? { row: at.row, col: at.col } : null });
+          images: 0, cell: at ? { row: at.row, col: at.col } : null, textChars: 0, boldChars: 0, spaceBefore: 0, spaceAfter: 0 });
       }
       continue;
     }
@@ -102,6 +120,25 @@ export function parseParagraphs(xml, { math = false } = {}) {
       if (name === 'w:ilvl' && a['w:val'] !== undefined) cur.ilvl = String(a['w:val']);
       if (name === 'w:numId' && a['w:val'] !== undefined) cur.numId = String(a['w:val']);
       if (name === 'w:pStyle' && a['w:val'] !== undefined) cur.style = String(a['w:val']);
+      // 段前段后距（w:pPr 里 w:rPr 下的 w:spacing 是字距，带 w:val，不是这个）
+      if (name === 'w:spacing' && a['w:val'] === undefined && !closing) {
+        const tw = (k, lines) => (a[lines] !== undefined ? Number(a[lines]) * 2.4 : a[k] !== undefined ? Number(a[k]) : 0) || 0;
+        cur.spaceBefore = tw('w:before', 'w:beforeLines');
+        cur.spaceAfter = tw('w:after', 'w:afterLines');
+      }
+      continue;
+    }
+    // 字的格式：加粗（只看 run 自己的 rPr，不看修订前的旧格式）
+    if (name === 'w:r') { run = closing || self ? null : { bold: null, style: null }; inRPr = 0; inRPrChange = 0; continue; }
+    if (run && name === 'w:rPr') { if (closing) inRPr--; else if (!self) inRPr++; continue; }
+    if (run && name === 'w:rPrChange') { if (closing) inRPrChange--; else if (!self) inRPrChange++; continue; }
+    if (run && inRPr > 0) {
+      if (inRPrChange === 0 && !closing) {
+        const a = attrs(rawAttrs);
+        if (name === 'w:b') run.bold = !/^(?:0|false|off)$/i.test(String(a['w:val'] ?? 'true'));
+        if (name === 'w:rStyle' && a['w:val'] !== undefined) run.style = String(a['w:val']);
+      }
+      continue;
     }
     if (name === 'w:t') { textTag = closing ? null : 'w:t'; continue; }
     // 公式（OMML）里的字只在 math 打开时收：结构化导入一直没收它，打开会改变生化那条管线的产出

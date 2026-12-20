@@ -58,16 +58,43 @@ const unescapeXml = (s) => String(s).replace(/&(#x?[0-9A-Fa-f]+|[a-z]+);/g, (who
 export const QUESTION_START = /^\s*(?:\d{1,3}\s*[.．、)）]|[（(]\s*\d{1,3}\s*[)）]|[一二三四五六七八九十]{1,3}\s*[、.．]|第\s*\d{1,3}\s*题)/;
 const Q_START = QUESTION_START;
 
-/** 若干行 → 若干段：每段不超过 pageChars，攒够 softChars 以后在下一道题的开头断开。head 是每段开头都带的一行（Excel 的表头）。 */
-export function chunkLines(lines, { softChars = DOC_LIMITS.softChars, pageChars = DOC_LIMITS.pageChars, head = null, isStart = (l) => Q_START.test(l) } = {}) {
+// 整段加粗的行末尾标的记号（docxLines）。拆题提示里说明它的意思，拆出来的题干、答案里去掉（lib/import-hand.js 的 stripMarks）
+export const BOLD_MARK = '【加粗】';
+const BOLD_END = /\s*【加粗】\s*$/;
+export const isBoldLine = (line) => BOLD_END.test(String(line));
+
+/**
+ * 若干行 → 若干段：每段不超过 pageChars，攒够 softChars 以后在下一道题的开头断开。head 是每段开头都带的一行（Excel 的表头）。
+ *
+ * blank：保留空行（Word 里题和题之间的空段落，2026-12）。连着几个空行留一个，段首段尾的不留。
+ * 文档里有空行或加粗记号时，"下一道题的开头"分强弱：前面是空行、或者整行加粗的才算强的，攒够 softChars 在强的开头断；
+ * 弱的（答案里的「1.外部条件」「2.内部条件」也长得像题号）要攒到 softChars 和 pageChars 中间才断——
+ * 不然一道问答题的答案会被切到两段里，后一段开头那几行没头没尾，拆题时被当成新的题。
+ */
+export function chunkLines(lines, { softChars = DOC_LIMITS.softChars, pageChars = DOC_LIMITS.pageChars, head = null, isStart = (l) => Q_START.test(l), blank = false } = {}) {
   const out = [];
   let cur = [];
   let n = 0;
-  const flush = () => { if (cur.length) out.push((head ? [head, ...cur] : cur).join('\n')); cur = []; n = 0; };
+  const flush = () => {
+    while (cur.length && !cur[cur.length - 1].trim()) cur.pop();
+    if (cur.length) out.push((head ? [head, ...cur] : cur).join('\n'));
+    cur = []; n = 0;
+  };
+  const structured = blank && lines.some((l, i) => isBoldLine(l) || (i > 0 && !String(l).trim()));
+  const weakAt = softChars + Math.floor((pageChars - softChars) / 2);
+  let prevBlank = true;
   for (const raw of lines) {
     const line = String(raw);
-    if (!line.trim()) continue;
-    if (cur.length && (n + line.length > pageChars || (n >= softChars && isStart(line)))) flush();
+    if (!line.trim()) {
+      if (blank && cur.length && cur[cur.length - 1].trim()) { cur.push(''); n += 1; }
+      prevBlank = true;
+      continue;
+    }
+    const start = isStart(line);
+    const strong = !structured || (start && (prevBlank || isBoldLine(line))) || (prevBlank && isBoldLine(line));
+    const breakHere = (start || (structured && strong)) && n >= (strong ? softChars : weakAt);
+    if (cur.length && (n + line.length > pageChars || breakHere)) flush();
+    prevBlank = false;
     // 一行就超长的（一大段阅读原文）：按 pageChars 硬切
     if (line.length > pageChars) {
       for (let i = 0; i < line.length; i += pageChars) { cur.push(line.slice(i, i + pageChars)); n += pageChars; flush(); }
@@ -81,6 +108,33 @@ export function chunkLines(lines, { softChars = DOC_LIMITS.softChars, pageChars 
 }
 
 // ---------------------------------------------------------------- Word
+
+/**
+ * styles.xml 里加粗的样式（段落样式、字符样式）：样式自己的 rPr 里有 w:b，或者它基于（basedOn）的样式加粗、自己没关掉。
+ * 标题样式常是加粗的；问答题的题目用了"加粗"字符样式的也算。
+ */
+function boldStyleIds(xml) {
+  const own = new Map();
+  for (const block of String(xml || '').split(/<w:style\b/).slice(1)) {
+    const id = /w:styleId="([^"]+)"/.exec(block)?.[1];
+    if (!id) continue;
+    const body = block.split('</w:style>')[0];
+    const rPr = /<w:rPr>([\s\S]*?)<\/w:rPr>/.exec(body.replace(/<w:pPr>[\s\S]*?<\/w:pPr>/, ''))?.[1] || '';
+    const b = /<w:b(?:\s+w:val="([^"]*)")?\s*\/>/.exec(rPr);
+    own.set(id, { bold: b ? !/^(?:0|false|off)$/i.test(b[1] ?? 'true') : null, basedOn: /<w:basedOn w:val="([^"]+)"/.exec(body)?.[1] || null });
+  }
+  const out = new Set();
+  for (const id of own.keys()) {
+    let at = id;
+    for (let hop = 0; at && hop < 10; hop++) {
+      const st = own.get(at);
+      if (!st) break;
+      if (st.bold !== null) { if (st.bold) out.add(id); break; }
+      at = st.basedOn;
+    }
+  }
+  return out;
+}
 
 /** styles.xml 里带自动编号的段落样式：styleId → { numId, ilvl }（"列表编号"这类样式的编号写在样式上，不在段落上） */
 function styleNumbering(xml) {
@@ -100,8 +154,9 @@ export async function docxLines(bytes) {
   const doc = files.get('word/document.xml');
   if (!doc) throw fail('bad_docx', '这个 Word 文件里没有正文（word/document.xml），可能已经损坏');
   const warnings = [];
-  const paras = parseParagraphs(entryText(doc), { math: true });
-  const styles = styleNumbering(files.has('word/styles.xml') ? entryText(files.get('word/styles.xml')) : '');
+  const stylesXml = files.has('word/styles.xml') ? entryText(files.get('word/styles.xml')) : '';
+  const paras = parseParagraphs(entryText(doc), { math: true, boldStyles: boldStyleIds(stylesXml) });
+  const styles = styleNumbering(stylesXml);
   for (const p of paras) {
     if (!p.numId && p.style && styles.has(p.style)) { p.numId = styles.get(p.style).numId; p.ilvl = p.ilvl ?? styles.get(p.style).ilvl; }
   }
@@ -117,6 +172,15 @@ export async function docxLines(bytes) {
     if (cols.some(Boolean)) lines.push(cols.join(' | '));
     row = null;
   };
+  // 段距比全文常见的段距明显大的地方也当空行（"题和题之间有空行或者间隔"）：只看段落上直接写的段前段后距，
+  // 每段都一样的（整篇设了段后 0.5 行）不算——那样处处都是"间隔"，等于没有
+  const gapOf = (a, b) => (a.spaceAfter || 0) + (b.spaceBefore || 0);
+  const body = paras.filter((p) => !p.cell && (p.text.trim() || p.images));
+  const gaps = new Map();
+  for (let i = 1; i < body.length; i++) { const g = gapOf(body[i - 1], body[i]); gaps.set(g, (gaps.get(g) || 0) + 1); }
+  const usual = [...gaps.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0]?.[0] ?? 0;
+  const wideGap = (g) => g >= 200 && g > usual;
+  let prevBody = null;
   for (const p of paras) {
     const text = (p.number ? `${p.number} ${p.text || ''}` : (p.text || '')).replace(/\t+/g, ' ').replace(/[ \u00a0]{3,}/g, '  ');
     const pic = p.images ? ` ${'[图]'.repeat(p.images)}` : '';
@@ -129,9 +193,15 @@ export async function docxLines(bytes) {
       continue;
     }
     flushRow();
-    for (const ln of `${text}${pic}`.split('\n')) if (ln.trim()) lines.push(ln.replace(/\s+$/, ''));
+    if (!text.trim() && !p.images) { lines.push(''); continue; }   // 空段落：题和题之间的空行
+    if (prevBody && wideGap(gapOf(prevBody, p))) lines.push('');
+    prevBody = p;
+    // 整段（九成以上的字）加粗的，每行末尾标【加粗】：问答题的题目常加粗、答案不加粗
+    const bold = p.textChars >= 2 && p.boldChars >= p.textChars * 0.9;
+    for (const ln of `${text}${pic}`.split('\n')) if (ln.trim()) lines.push(ln.replace(/\s+$/, '') + (bold ? ` ${BOLD_MARK}` : ''));
   }
   flushRow();
+  // 空行原样给出（开头、末尾、连着的几个由 chunkLines 收拾）
   return { lines, images, warnings };
 }
 
@@ -254,7 +324,7 @@ export async function documentPages(name, bytes) {
     const r = await docxLines(bytes);
     images = r.images;
     warnings.push(...r.warnings);
-    pages = chunkLines(r.lines);
+    pages = chunkLines(r.lines, { blank: true });
   } else {
     const r = await xlsxSheets(bytes);
     images = r.images;
@@ -264,7 +334,7 @@ export async function documentPages(name, bytes) {
       pages.push(...chunkLines(lines, { head, isStart: () => true }));
     }
   }
-  const chars = pages.reduce((n, p) => n + p.replace(/\s+/g, '').length, 0);
+  const chars = pages.reduce((n, p) => n + p.replace(/【加粗】/g, '').replace(/\s+/g, '').length, 0);
   if (!chars) throw fail('empty_document', `「${name}」里没有读出文字${images ? `（只有 ${images} 张图——图里的字要拍照导入）` : ''}`);
   if (images) warnings.push(`有 ${images} 张图没有导进来（文字里标了 [图]）。要靠图才能做的题，核对时补上或删掉`);
   if (pages.length > DOC_LIMITS.maxPages) {

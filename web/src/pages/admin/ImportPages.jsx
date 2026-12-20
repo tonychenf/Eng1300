@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { api, get, patch, post, postIdempotent, put } from '../../api.js';
+import { get, patch, post, postIdempotent, put } from '../../api.js';
 import { Alert, Loading, PageHead } from '../../components/ui.jsx';
 import { formatBeijing } from '../../lib/time.js';
 import { assessFile, prepareUpload } from '../../lib/photo-qc.js';
@@ -247,7 +247,7 @@ export function ImportNew() {
               {it.doc ? (
                 <details className="tiny">
                   <summary>看读出来的文字</summary>
-                  <pre className="bench-text" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflow: 'auto' }}>{it.doc.pages.join('\n\n')}</pre>
+                  <SourceText text={it.doc.pages.join('\n\n')} style={{ maxHeight: 240, overflow: 'auto' }} />
                 </details>
               ) : null}
               <div className="row" style={{ gap: 6, marginTop: 6 }}>
@@ -387,6 +387,19 @@ export function ImportJob() {
 }
 
 // 分批拆题的进度：一批拆好就存下（关了页面、失败了都留着），没拆成的下一分钟自动再试、太长的切两半
+// 原文：Word 里整段加粗的行读出来时末尾标着【加粗】（交给拆题看的记号），给人看时去掉记号、加粗显示
+function SourceText({ text, style }) {
+  const lines = String(text || '').split('\n');
+  return (
+    <pre className="bench-text" style={{ whiteSpace: 'pre-wrap', ...style }} data-testid="source-text">
+      {lines.map((ln, i) => {
+        const m = ln.match(/^(.*?)\s*【加粗】\s*$/);
+        return <span key={i}>{m ? <strong>{m[1]}</strong> : ln}{i < lines.length - 1 ? '\n' : ''}</span>;
+      })}
+    </pre>
+  );
+}
+
 const PIECE_BADGE = { 已拆: 'ok', 失败: 'danger', 拆题中: 'info', 待拆: 'gray' };
 function SplitProgress({ split, failed }) {
   const retrying = split.pieces.filter((p) => p.status === '待拆' && p.error);
@@ -423,6 +436,38 @@ function SplitProgress({ split, failed }) {
 
 function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, setMsg, onCommitted }) {
   const { issues, pendingIssues, draft, types } = data;
+  // 删题只是打标记（用户 2026-12-20：入库时统一删，之前随时能撤销）；也可以勾选几道一起标
+  const marked = new Set(draft.deleted || []);
+  const [picked, setPicked] = useState(() => new Set());
+  const allIds = new Set(draft.sections.flatMap((s) => s.questions.map((q) => q.id)));
+  const pickedNow = [...picked].filter((id) => allIds.has(id) && !marked.has(id));
+  const togglePick = (id, on) => setPicked((old) => { const n = new Set(old); if (on) n.add(id); else n.delete(id); return n; });
+  async function mark(ids, deleted) {
+    const r = await act(deleted ? '标记删除' : '撤销删除', () => postIdempotent(`/admin/import/jobs/${jobId}/questions/marks`, { ids, deleted }));
+    if (r && deleted) setPicked((old) => { const n = new Set(old); for (const id of ids) n.delete(id); return n; });
+    return r;
+  }
+  // 「这页没问题」点完跳到下一页（用户 2026-12-20：以前点了页面上看不出变化，像没用）；最后一页留在原地、说还剩什么。
+  // 跳到哪一页按页号记：刷新之后"只看有可疑处的页"里这一页会消失，按下标跳会跳过一页
+  const pageTop = useRef(null);
+  const [goNo, setGoNo] = useState(null);
+  const [lastDone, setLastDone] = useState(null);
+  useEffect(() => {
+    if (goNo == null) return;
+    const i = shown.findIndex((p) => p.pageNo === goNo);
+    if (i >= 0) setPageIdx(i);
+    setGoNo(null);
+    pageTop.current?.scrollIntoView({ block: 'start' });
+  }, [goNo, shown]);
+  const goPage = (i) => { setLastDone(null); setPageIdx(i); };
+  async function pageOk() {
+    const at = shown.findIndex((p) => p.pageNo === cur.pageNo);
+    const next = at >= 0 ? shown[at + 1] : null;
+    const r = await act('这页没问题', () => postIdempotent(`/admin/import/jobs/${jobId}/pages/${cur.pageNo}/ok`));
+    if (!r) return;
+    if (next) { setLastDone(null); setGoNo(next.pageNo); } else setLastDone(cur.pageNo);
+  }
+  const firstIssuePage = shown.findIndex((p) => issues.some((i) => !i.resolved && i.pageNo === p.pageNo));
   const jobIssues = issues.filter((i) => i.pageNo == null || i.scope === 'job');
   const qsOn = (p) => draft.sections.flatMap((s, si) => s.questions.map((q) => ({ ...q, si, section: s }))).filter((q) => q.pageNo === p.pageNo);
   const resolve = (ids) => act('处理可疑处', () => postIdempotent(`/admin/import/jobs/${jobId}/issues/resolve`, { ids }));
@@ -446,20 +491,22 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
     if (r) setMsg(`第 ${cur.pageNo} 张已重新排队识别，识别完会替换这一页的题`);
   }
   async function commit() {
+    if (marked.size && !confirm(`入库时会删掉标记的 ${marked.size} 道题，删了就找不回来了。继续吗？`)) return;
     const r = await act('入库', () => post(`/admin/import/jobs/${jobId}/commit`));
     if (!r) return;
     onCommitted(r);
-    setMsg(`已入库 ${r.questions} 道题，正在生成答案和解析…`);
+    const done = `已入库 ${r.questions} 道题${r.deleted ? `（删掉了标记的 ${r.deleted} 道）` : ''}`;
+    setMsg(`${done}，正在生成答案和解析…`);
     // 一批 20 道，一批一批出到完（一百多道一次出不完，见 lib/ai-answers.js）；每出完一批报一次进度
     try {
       const a = await generateAllAnswers(r.examId, {
-        onProgress: (p) => setMsg(`已入库 ${r.questions} 道题，正在生成答案和解析…（已做 ${p.attempted} 道，还剩 ${p.remaining} 道）`),
+        onProgress: (p) => setMsg(`${done}，正在生成答案和解析…（已做 ${p.attempted} 道，还剩 ${p.remaining} 道）`),
       });
-      setMsg(`已入库 ${r.questions} 道题；AI 生成了 ${a.generated} / ${a.attempted} 道的答案和解析（待你核对）` +
+      setMsg(`${done}；AI 生成了 ${a.generated} / ${a.attempted} 道的答案和解析（待你核对）` +
         `${a.withMaterialAnswer ? `，其中 ${a.withMaterialAnswer} 道按资料上的答案出` : ''}。` +
         (a.interrupted ? `还剩 ${a.remaining} 道没做：${a.interrupted}` : ''));
     } catch (e) {
-      setMsg(`已入库 ${r.questions} 道题；生成答案这一步没成功（${e.message}）。题已经在题库里了，可以在校对页逐题填答案。`);
+      setMsg(`${done}；生成答案这一步没成功（${e.message}）。题已经在题库里了，可以在校对页逐题填答案。`);
     }
   }
 
@@ -481,15 +528,34 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
             <button className="btn" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
           </div>
         ) : null}
+        {marked.size ? (
+          <div className="row small" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="review-marked-total">
+            <span>已标记删除 {marked.size} 道，入库时删掉</span>
+            <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => mark([...marked], false)} data-testid="review-undelete-all">全部撤销</button>
+          </div>
+        ) : null}
         <div className="row" style={{ gap: 6, marginTop: 8 }}>
-          <button className="btn ghost sm" disabled={pageIdx <= 0} onClick={() => setPageIdx(pageIdx - 1)}>上一页</button>
-          <button className="btn ghost sm" disabled={pageIdx >= shown.length - 1} onClick={() => setPageIdx(pageIdx + 1)} data-testid="review-next">下一页</button>
+          <button className="btn ghost sm" disabled={pageIdx <= 0} onClick={() => goPage(pageIdx - 1)}>上一页</button>
+          <button className="btn ghost sm" disabled={pageIdx >= shown.length - 1} onClick={() => goPage(pageIdx + 1)} data-testid="review-next">下一页</button>
           <span className="tiny muted">{shown.length ? `${pageIdx + 1} / ${shown.length}${onlyIssues ? '（有可疑处的页）' : ''}` : '没有要看的页'}</span>
         </div>
       </div>
 
+      {lastDone != null ? (
+        <div className="card card-pad" data-testid="review-all-done" style={{ background: pendingIssues ? 'var(--warn-tint)' : 'var(--primary-tint)' }}>
+          {pendingIssues ? (
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="small">已经是最后一页了，还有 {pendingIssues} 处可疑没处理{firstIssuePage < 0 ? '（在上面整份资料的提示里）' : ''}，处理完才能入库。</span>
+              {firstIssuePage >= 0 ? <button className="btn ghost sm" onClick={() => goPage(firstIssuePage)} data-testid="review-goto-issue">去第一处可疑</button> : null}
+            </div>
+          ) : (
+            <span className="small">都看完了，可以入库{marked.size ? `（入库时删掉标记的 ${marked.size} 道）` : ''}。</span>
+          )}
+        </div>
+      ) : null}
+
       {cur ? (
-        <div className="card card-pad stack" data-testid="review-page">
+        <div className="card card-pad stack" data-testid="review-page" ref={pageTop} style={{ scrollMarginTop: 12 }}>
           <div className="spread">
             <strong data-testid="review-page-title">{cur.source
               ? `第 ${cur.pageNo} 段 · ${DOC_NAME[cur.source.kind] || '文档'}「${cur.source.filename}」第 ${cur.source.part}/${cur.source.parts} 段`
@@ -500,19 +566,39 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
             <IssueLine key={i.id} issue={i} busy={busy} onOk={() => resolve([i.id])} />
           ))}
           {issues.filter((i) => i.pageNo === cur.pageNo && !i.resolved).length === 0 ? <p className="small" style={{ color: 'var(--ok)', margin: 0 }} data-testid="review-clean">本页没有可疑处</p> : null}
+          {qsOn(cur).some((q) => !marked.has(q.id)) ? (
+            <div className="import-batch" data-testid="review-batch">
+              <label className="import-pick small">
+                <input type="checkbox" data-testid="review-pick-page"
+                  checked={qsOn(cur).filter((q) => !marked.has(q.id)).every((q) => picked.has(q.id))}
+                  onChange={(e) => { for (const q of qsOn(cur)) if (!marked.has(q.id)) togglePick(q.id, e.target.checked); }} />
+                全选这一页
+              </label>
+              <span className="small" data-testid="review-picked">{pickedNow.length ? `已勾选 ${pickedNow.length} 道` : '勾选要删的题，一起标记删除'}</span>
+              {pickedNow.length ? (
+                <>
+                  <button className="btn sm" disabled={Boolean(busy)} onClick={() => mark(pickedNow, true)} data-testid="review-delete-picked">删除勾选的 {pickedNow.length} 道</button>
+                  <button className="btn ghost sm" onClick={() => setPicked(new Set())}>取消勾选</button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
           {qsOn(cur).map((q) => (
             <QuestionEditor key={`${q.id}-${q.stem}-${(q.options || []).join('|')}-${q.no}-${q.questionType}-${q.answer}-${q.explanation}`} q={q} types={types} jobId={jobId}
               issues={issues.filter((i) => i.qid === q.id && !i.resolved)} edited={(draft.edited || {})[q.id]}
-              busy={busy} act={act} resolve={resolve} />
+              busy={busy} act={act} resolve={resolve}
+              marked={marked.has(q.id)} picked={picked.has(q.id)} onPick={(on) => togglePick(q.id, on)} onMark={(on) => mark([q.id], on)} />
           ))}
           {!qsOn(cur).length && cur.status !== '失败' ? <p className="small muted">这一页没有拆出题（说明、页眉之类）。</p> : null}
           <details>
             <summary className="small">{cur.source ? '看这一段的原文' : '看这一页识别出的原文'}</summary>
-            <pre className="bench-text" style={{ whiteSpace: 'pre-wrap' }}>{cur.text || '（没有识别出文字）'}</pre>
+            <SourceText text={cur.text || '（没有识别出文字）'} />
             {cur.textAlt ? (<><div className="tiny muted">第二遍识别：</div><pre className="bench-text" style={{ whiteSpace: 'pre-wrap' }}>{cur.textAlt}</pre></>) : null}
           </details>
           <div className="row" style={{ gap: 8 }}>
-            <button className="btn sm" data-testid="review-page-ok" disabled={Boolean(busy)} onClick={() => act('这页没问题', () => postIdempotent(`/admin/import/jobs/${jobId}/pages/${cur.pageNo}/ok`))}>这页没问题</button>
+            <button className="btn sm" data-testid="review-page-ok" disabled={Boolean(busy)} onClick={pageOk}
+              title={pageIdx < shown.length - 1 ? '这一页的可疑处都算看过了，接着看下一页' : '这一页的可疑处都算看过了'}>
+              {pageIdx < shown.length - 1 ? '这页没问题，看下一页' : '这页没问题'}</button>
             {cur.source ? null : (
               <label className={`btn ghost sm${busy ? ' disabled' : ''}`}>这页重拍
                 <input type="file" accept="image/*" className="visually-hidden" data-testid="review-retake"
@@ -525,7 +611,7 @@ function Review({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setO
 
       <div className="sticky-actions">
         <button className="btn" data-testid="review-commit" disabled={Boolean(busy) || pendingIssues > 0} onClick={commit}>
-          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : '入库'}
+          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : marked.size ? `入库（删掉标记的 ${marked.size} 道）` : '入库'}
         </button>
       </div>
     </div>
@@ -552,7 +638,7 @@ function handwritingLine(q) {
   return q.answer === q.handwrittenAnswer ? `${head}，和资料上印的一样` : `${head}（资料上印着答案，先按印的）`;
 }
 
-function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve }) {
+function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve, marked, picked, onPick, onMark }) {
   const [no, setNo] = useState(q.no ?? '');
   const [type, setType] = useState(q.questionType);
   const [stem, setStem] = useState(q.stem || '');
@@ -565,10 +651,25 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
     no: no === '' ? null : Number(no), questionType: type, stem, options: opts.trim() ? opts.split('\n').map((x) => x.trim()).filter(Boolean) : null,
     answer: ans.trim() || null, explanation: expl.trim() || null,
   }));
+  if (marked) {
+    // 标记删除了：只留一行和"撤销"，入库时才真的删掉（可疑处也不再算它的）
+    return (
+      <div className="import-q marked" data-testid="review-question" data-marked="1">
+        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <span className="import-q-stem small">第 {q.no ?? '?'} 题 · {q.stem || '（题干是空的）'}</span>
+          <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => onMark(false)} data-testid="review-undelete">撤销</button>
+        </div>
+        <span className="tiny">已标记删除，入库时删掉</span>
+      </div>
+    );
+  }
   return (
     <div className={`import-q${issues.length ? ' suspect' : ''}`} data-testid="review-question">
       {issues.map((i) => <IssueLine key={i.id} issue={i} busy={busy} onOk={() => resolve([i.id])} />)}
       <div className="row" style={{ gap: 8 }}>
+        <label className="import-pick" title="勾选，和别的题一起标记删除">
+          <input type="checkbox" aria-label={`勾选第 ${q.no ?? '?'} 题`} checked={picked} onChange={(e) => onPick(e.target.checked)} data-testid="review-pick" />
+        </label>
         <input className="input" style={{ width: 80 }} inputMode="numeric" aria-label="题号" value={no} onChange={(e) => setNo(e.target.value)} />
         <select className="input" style={{ flex: 1, minWidth: 0 }} aria-label="题型" value={type} onChange={(e) => setType(e.target.value)}>
           {types.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}
@@ -603,7 +704,8 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve })
       ) : null}
       <div className="row" style={{ gap: 8 }}>
         <button className="btn sm" disabled={!dirty || Boolean(busy)} onClick={save} data-testid="review-save">保存</button>
-        <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => confirm('删掉这一道？（页眉、说明被当成了题时用）') && act('删题', () => api(`/admin/import/jobs/${jobId}/questions/${q.id}`, { method: 'DELETE' }))}>删掉这道</button>
+        <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => onMark(true)} data-testid="review-delete"
+          title="只是打个标记，入库时才删；之前随时能撤销">删掉这道</button>
         {edited?.length ? <span className="tiny muted">改过：{edited.join('、')}</span> : null}
       </div>
     </div>

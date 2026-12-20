@@ -197,6 +197,8 @@ const splitLog = [];
 //   "答案：B" / "解析：…" 跟在题后 → 那道题的 answer / explanation；
 //   "参考答案" 那一行之后的 "2. B"、"1-5 BCADB" → 顶层 answerKey（不拆成题）；
 //   Excel 的 "第 N 行　题号：1；题干：…；A：…；答案：B" → 一行一道题。
+// 问答题（【题型码】N. 题干）的答案里"数字. "开头的分点照偷懒的模型拆成单独的选择题，分点下面那几行丢掉（当选项没读出来）——
+// 由 Worker 按原文的加粗、空行并回去（lib/import-essay.js）。行末的【加粗】原样抄进题干，由 Worker 去掉。
 function stubSplit(prompt) {
   const blocks = [...prompt.matchAll(/【第 (\d+) (?:张照片|段)[^】]*】\n([\s\S]*?)(?=\n\n【第 |$)/g)];
   const questions = [];
@@ -205,7 +207,7 @@ function stubSplit(prompt) {
   for (const [, pageNo, text] of blocks) {
     inKey = false;   // 答案表只管它所在的那一页 / 段
     for (const ln of text.split('\n')) {
-      if (/^【工作表/.test(ln)) continue;
+      if (!ln.trim() || /^【工作表/.test(ln)) continue;
       if (/^参考答案/.test(ln.trim())) { inKey = true; continue; }
       if (inKey) {
         const range = ln.match(/^(\d+)\s*-\s*(\d+)\s+([A-Z]+)$/);
