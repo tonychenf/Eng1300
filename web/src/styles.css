@@ -957,6 +957,12 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
 .import-issue.red { background: var(--danger-tint); }
 .import-q { border: 1px solid var(--line); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .import-q.suspect { border-color: var(--warn); background: #fffaf0; }
+/* 标记删除的题：灰掉、只留一行和"撤销"（入库时才真的删掉） */
+.import-q.marked { border-style: dashed; background: var(--line-soft); color: var(--muted); }
+.import-q.marked .import-q-stem { text-decoration: line-through; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.import-pick { display: inline-flex; align-items: center; gap: 6px; min-height: var(--tap); cursor: pointer; }
+.import-pick input { width: 20px; height: 20px; }
+.import-batch { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 10px; border-radius: 8px; background: var(--primary-tint); }
 
 /* 核答案（第三期 D）：AI 的答案大字，对 / 改两个大按钮在屏幕下半部（手机单手能点） */
 .answer-big { font-size: 28px; font-weight: 700; color: var(--primary); overflow-wrap: anywhere; }

@@ -156,7 +156,7 @@ console.log('== 选项不按 A、B、C、D 往下排（用户拍的英语题书�
     ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁', 'E. 戊', 'F. 己']);
   // 识别时手写标成【手写：…】、批注标成【批注：…】（IMPORT_OCR_PROMPT）：不是选项的字
   check('选项后面的批注、行尾的手写答案不进选项', at0([
-    '177. We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】',
+    '177. We never ____ when we meet with difficulties in our work.  【手写：B（划掉）】【手写：A】',
     'A) lose heart 【批注：失去信心】  B) lose our heart',
     'C) lose our hearts  D) lose hearts  【手写：A】',
   ].join('\n')), ['A. lose heart', 'B. lose our heart', 'C. lose our hearts', 'D. lose hearts']);
@@ -174,17 +174,17 @@ console.log('== 选项不按 A、B、C、D 往下排（用户拍的英语题书�
     ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁']);
 
   // 整页：转写稿第 173 页改成照片上的排法（178 两栏竖排、182 错位、169 的选项和题干隔一个空行、
-  // 手写的原答案和红笔改的、批注照新的识别提示词标出来），选项全去掉再找回。期望是转写稿原来的选项
+  // 划掉的原答案和改成的、批注照新的识别提示词标出来），选项全去掉再找回。期望是转写稿原来的选项
   const t = TRUTH_PAGES.find((p) => p.page === 173);
   const photo = t.text
-    .replace('169. When the meeting began, the Party secretary spoke ____.\n', '169. When the meeting began, the Party secretary spoke ____. 【手写：A→D（红笔改）】\n\n')
-    .replace('177. We never ____ when we meet with difficulties in our work.', '177. We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】')
+    .replace('169. When the meeting began, the Party secretary spoke ____.\n', '169. When the meeting began, the Party secretary spoke ____. 【手写：A（划掉）】【手写：D】\n\n')
+    .replace('177. We never ____ when we meet with difficulties in our work.', '177. We never ____ when we meet with difficulties in our work.  【手写：B（划掉）】【手写：A】')
     .replace('A) lose heart  B) lose our heart', 'A) lose heart 【批注：失去信心】  B) lose our heart')
     .replace('A) To believe it or not to  B) Believe it or not\nC) To believe it or not  D) Believe it or not to',
       'A) To believe it or not to      C) To believe it or not\nB) Believe it or not      D) Believe it or not to   【手写：B】')
     .replace('A) nothing wrong seriously  B) seriously nothing wrong\nC) nothing seriously wrong  D) seriously wrong nothing',
       '                        C) nothing seriously wrong\nA) nothing wrong seriously      D) seriously wrong nothing\nB) seriously nothing wrong      【手写：C】');
-  check('改出来的照片排法确实和转写稿不一样（五处都改到了）', (photo.match(/【/g) || []).length === 5 && photo.includes('      C) To believe'), true);
+  check('改出来的照片排法确实和转写稿不一样（七个标记都改进去了）', (photo.match(/【/g) || []).length === 7 && photo.includes('      C) To believe'), true);
   const qs = [];
   for (const block of t.text.split(/\n(?=\d+\. )/)) {
     const [first, ...rest] = block.split('\n');

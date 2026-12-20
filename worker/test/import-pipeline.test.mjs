@@ -4,7 +4,7 @@ import { checkDraft, pageQuickIssues, optionLetters, blankNumbers, altDiffs } fr
 import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, normalizeAnswers, pageHeader, splitPrompt,
   estimateSplitTokens, SPLIT_TOKENS_PER_CALL, tailOf, SPLIT_TAIL_CHARS, splitPiece, piecePages, textBefore, halvePiece, assembleSplit,
   parseModelJSON, splitFailure, normalizeOptions, resolveQuestionType, SPLIT_MIN_PIECE_CHARS, SPLIT_TIMEOUT_MS,
-  stripMarks, finalHandwriting } from '../src/lib/import-split.js';
+  stripMarks, readHandwriting } from '../src/lib/import-split.js';
 import { QUESTION_START } from '../src/import/doc-text.js';
 import { takePrintedPage, IMPORT_OCR_PROMPT, IMPORT_OCR_PROMPT_ALT } from '../src/lib/import-queue.js';
 import { draftToGroupFile } from '../src/routes/admin-import-jobs.js';
@@ -267,9 +267,19 @@ console.log('== 拆题的输出量、跨段接着写的答案（2026-12，用户
   check('后一次调用的提示带着前一段的尾巴，要 continuation；第一次调用不提',
     [pr('上一段最后一行XYZ').includes('上一段最后一行XYZ'), pr('上一段最后一行XYZ').includes('"continuation":null'), pr(null).includes('continuation')], [true, true, false]);
   check('提示讲了：题后没写「答案」的参考答案也是答案；答案里的分点不是新题；名词解释冒号后是答案',
-    ['前面没写「答」「答案」也是', '它们是答案的一部分，不是新的题', '解释照抄进 answer'].map((k) => pr(null).includes(k)), [true, true, true]);
+    ['前面没写「答」「答案」也是', '它们也是答案的一部分，不是新的题', '解释照抄进 answer'].map((k) => pr(null).includes(k)), [true, true, true]);
+  // 2026-12-20 用户："只有提要求的那一句才是问题，后面都是答案"——哪句是题几样一起看：提问、加粗、空行
+  check('提示讲了：哪句是题要几样一起看（提问还是陈述、【加粗】、前面隔着空行），【加粗】不抄进题干',
+    ['答案是在陈述', '行末标着【加粗】', '前面隔着空行', '先看清这一段哪部分是题、哪部分是答案', '【加粗】只是格式记号'].map((k) => pr(null).includes(k)), [true, true, true, true, true]);
 
   const vq = { no: 1, questionType: 'short_answer', stem: 's', pageNo: 2 };
+  {
+    const r = validateSplit({ sections: [{ type: '简答题', title: '三、简答题 【加粗】', questions: [{ ...vq, stem: '简述甲。 【加粗】', answer: '答甲 【加粗】' }] }],
+      continuation: { answer: '接着写的 【加粗】' } }, { typeCodes: ['short_answer'], pageNos: [2] });
+    const x = r.sections[0].questions[0];
+    check('模型抄进题干、答案、大题标题、接续里的【加粗】都去掉，不当手写', [x.stem, x.answer, r.sections[0].title, r.continuation.answer, x.handwrittenAnswer],
+      ['简述甲。', '答甲', '三、简答题', '接着写的', null]);
+  }
   const cont = (c) => { try { return validateSplit({ sections: [{ questions: [vq] }], continuation: c }, { typeCodes: ['short_answer'], pageNos: [2] }).continuation; } catch (e) { return e.code; } };
   check('continuation：null、全空 → 没有；答案 → 收下；直接写成一段字的当答案收下（标 loose）；数组、选项认不出 → 形状不对（整批重试）',
     [cont(null), cont({ answer: null, stem: '…' }), cont({ answer: '乙' }), cont('乙'), cont(['乙']), cont({ options: 'C' })],
@@ -410,65 +420,86 @@ console.log('== 后一批看得到前一批结尾，接着写的答案并回上�
   }
 }
 
-console.log('\n== 手写的答案、改过的、批注（2026-12，用户拍的英语题书：177 题黑笔写 B、红笔改成 A，A 旁边红笔注「失去信心」） ==');
+console.log('\n== 手写的答案：按划没划掉认、不按颜色；批注（2026-12，用户拍的英语题书：177 题写了 B 划掉、改成 A，A 旁边注「失去信心」） ==');
 {
-  check('「B→A（红笔改）」：取改后的 A，原来的 B 另记，是红笔', finalHandwriting('B→A（红笔改）'), { answer: 'A', from: 'B', red: true });
-  check('没改过的原样、不是红笔', finalHandwriting('C'), { answer: 'C', from: null, red: false });
-  check('改了两回、箭头写成 ->', finalHandwriting('B -> C -> A'), { answer: 'A', from: 'B→C', red: false });
-  check('看不出先后的不猜：原样留着（出完答案和 AI 的比不上，会排进核答案）', finalHandwriting('B / A（看不出先后）'), { answer: 'B / A', from: null, red: false });
-  check('只用红笔写的', finalHandwriting('D（红笔）'), { answer: 'D', from: null, red: true });
-  check('黑笔改的不算红笔', finalHandwriting('B→A（黑笔改）').red, false);
-  check('答案本身带「红」字（填空写的红细胞）不算红笔', finalHandwriting('红细胞').red, false);
-  check('题干末尾的手写标记去掉、手写的内容取出来',
-    stripMarks('We never ____ when we meet with difficulties in our work.  【手写：B→A（红笔改）】'),
-    { text: 'We never ____ when we meet with difficulties in our work.', hands: ['B→A（红笔改）'] });
+  // 用户 2026-12-20："不应该被颜色来区分，而是根据编辑者的意图，看他是不是把这个答案划掉了或者是把这个答案给涂涂掉了"
+  const hw = (...b) => readHandwriting(b);
+  check('一处手写、没划掉：就是它', hw('A'), { answer: 'A', struck: null, unclear: false });
+  check('写了 B 划掉、又写 A：A 算数，划掉的 B 另记', hw('B（划掉）', 'A'), { answer: 'A', struck: 'B', unclear: false });
+  check('涂掉、打了叉、擦掉的也算划掉', [hw('B（涂掉）', 'A'), hw('B（打了叉）', 'A'), hw('B（擦掉了，还看得出）', 'A')].map((h) => `${h.answer}/${h.struck}`), ['A/B', 'A/B', 'A/B']);
+  check('不看颜色：红笔写的被划掉了，没划掉的黑笔 D 算数', hw('B（红笔，划掉）', 'D（黑笔）'), { answer: 'D', struck: 'B', unclear: false });
+  check('不看颜色：红笔、黑笔各写一个、都没划：看不出哪个算数', hw('B（红笔）', 'A（黑笔）'), { answer: 'B / A', struck: null, unclear: true });
+  check('只用红笔写的一个：颜色的说明去掉，照样算数', hw('A（红笔）'), { answer: 'A', struck: null, unclear: false });
+  check('两个都没划：不替人挑', hw('B', 'C'), { answer: 'B / C', struck: null, unclear: true });
+  check('全划掉了：没有算数的', hw('B（划掉）'), { answer: null, struck: 'B', unclear: false });
+  check('涂得看不出的：□ 记成划掉的', hw('□（涂掉，看不清）', 'C'), { answer: 'C', struck: '□', unclear: false });
+  check('括号里说「没划掉」的不算划掉', hw('B（没划掉）', 'A'), { answer: 'B / A', struck: null, unclear: true });
+  check('「涂改」是说这个字改出来的，不算划掉', hw('A（涂改）'), { answer: 'A', struck: null, unclear: false });
+  check('划掉又照样写了一遍：就是它，不再列成划掉的', hw('B（划掉）', 'B'), { answer: 'B', struck: null, unclear: false });
+  check('模型把几处并成一句（「；」或说明的括号后面空一格）', [hw('B（划掉）；A'), hw('B（划掉） A')].map((h) => `${h.answer}/${h.struck}`), ['A/B', 'A/B']);
+  check('答案本身带括号的不拆', hw('f(x) dx'), { answer: 'f(x) dx', struck: null, unclear: false });
+  check('Markdown 删除线也算划掉', hw('~~B~~', 'A'), { answer: 'A', struck: 'B', unclear: false });
+  check('前一版写法：「B→A（红笔改）」箭头前的算改掉了', hw('B→A（红笔改）'), { answer: 'A', struck: 'B', unclear: false });
+  check('前一版写法：改了两回、箭头写成 ->', hw('B -> C -> A'), { answer: 'A', struck: 'B、C', unclear: false });
+  check('前一版写法：「B / A（看不出先后）」两个都没划', hw('B / A（看不出先后）'), { answer: 'B / A', struck: null, unclear: true });
+  check('答案本身带「红」「划」字的（填空写的红细胞）原样', hw('红细胞'), { answer: '红细胞', struck: null, unclear: false });
+  check('题干末尾的手写标记去掉、几处手写的内容都取出来',
+    stripMarks('We never ____ when we meet with difficulties in our work.  【手写：B（划掉）】【手写：A】'),
+    { text: 'We never ____ when we meet with difficulties in our work.', hands: ['B（划掉）', 'A'] });
   check('选项后面的批注去掉，不当手写答案', stripMarks('lose heart 【批注：失去信心】'), { text: 'lose heart', hands: [] });
   check('写在空格里的手写', stripMarks('nearly twice 【手写：A】 it is now.'), { text: 'nearly twice it is now.', hands: ['A'] });
 
   const v = validateSplit({ sections: [{ type: '单项选择', passage: 'Passage text 【批注：生词】 goes on.', questions: [
     // 模型把识别时的标记原样抄进了题干、选项，handwrittenAnswer 没写
-    { no: 177, questionType: 'single_choice', stem: 'We never ____ when we meet with difficulties.  【手写：B→A（红笔改）】',
+    { no: 177, questionType: 'single_choice', stem: 'We never ____ when we meet with difficulties.  【手写：B（划掉）】【手写：A】',
       options: ['A. lose heart 【批注：失去信心】', 'B. lose our heart', 'C. lose our hearts', 'D. lose hearts'], pageNo: 1 },
-    // 模型照规则写了 handwrittenAnswer「B→A」
+    // 模型照规则写了 handwrittenAnswer「A（划掉）；D」
     { no: 169, questionType: 'single_choice', stem: 'The secretary spoke ____.', options: ['A. at first', 'B. firstly', 'C. first of all', 'D. first'],
-      handwrittenAnswer: 'A→D', pageNo: 1 },
+      handwrittenAnswer: 'A（划掉）；D', pageNo: 1 },
+    // 模型把【手写：…】原样抄进了 handwrittenAnswer
+    { no: 171, questionType: 'single_choice', stem: 'He traveled ____.', options: ['A. as were', 'B. as was', 'C. as did', 'D. did as'],
+      handwrittenAnswer: '【手写：B（划掉）】【手写：C】', pageNo: 1 },
+    { no: 172, questionType: 'single_choice', stem: 'Believe it ____.', options: ['A. a', 'B. b', 'C. c', 'D. d'], handwrittenAnswer: 'B；C', pageNo: 1 },
     // 模型把手写的写进了 answer（资料答案出答案时为准，手写的不能混进去）
-    { no: 184, questionType: 'single_choice', stem: 'Popular ____ her pupils.', options: ['A. by', 'B. at', 'C. with', 'D. for'], answer: '【手写：D→C（红笔改）】', pageNo: 1 },
+    { no: 184, questionType: 'single_choice', stem: 'Popular ____ her pupils.', options: ['A. by', 'B. at', 'C. with', 'D. for'], answer: '【手写：D（划掉）】【手写：C】', pageNo: 1 },
     { no: 185, questionType: 'single_choice', stem: 'The doctor who ____ the surgery.', options: ['A. managed', 'B. made', 'C. produced', 'D. performed'],
       answer: 'D 【手写：B】', pageNo: 1 },
     { no: 170, questionType: 'single_choice', stem: 'Nearly twice ____ it is now.', options: ['A. what', 'B. that', 'C. as', 'D. which'], pageNo: 1 },
   ] }] }, { typeCodes: ['single_choice'], pageNos: [1] });
   const by = Object.fromEntries(v.sections[0].questions.map((x) => [x.no, x]));
-  const pick = (x) => [x.stem, x.answer, x.handwrittenAnswer, x.handwrittenFrom];
-  check('177：题干里的标记去掉，手写答案取改后的 A、原来写 B、是红笔（采用在合并时做，这里 answer 还空着）',
-    [...pick(by[177]), by[177].handwrittenRed], ['We never ____ when we meet with difficulties.', null, 'A', 'B', true]);
+  const pick = (x) => [x.stem, x.answer, x.handwrittenAnswer, x.handwrittenStruck, x.handwrittenUnclear];
+  check('177：题干里的标记去掉，手写答案是没划掉的 A、划掉的 B 另记（采用在合并时做，这里 answer 还空着）',
+    pick(by[177]), ['We never ____ when we meet with difficulties.', null, 'A', 'B', false]);
   check('177：选项 A 后面的批注去掉', by[177].options[0], 'A. lose heart');
-  check('169：模型写的「A→D」取改后的 D（没写颜色：不算红笔）', [by[169].handwrittenAnswer, by[169].handwrittenFrom, by[169].handwrittenRed], ['D', 'A', false]);
-  check('184：手写的不当资料答案，挪到手写答案', [by[184].answer, by[184].handwrittenAnswer, by[184].handwrittenFrom], [null, 'C', 'D']);
+  check('169：模型写的「A（划掉）；D」→ D，划掉的 A', [by[169].handwrittenAnswer, by[169].handwrittenStruck], ['D', 'A']);
+  check('171：模型原样抄进来的【手写：…】也认', [by[171].handwrittenAnswer, by[171].handwrittenStruck], ['C', 'B']);
+  check('172：两处都没划：看不出哪个算数', [by[172].handwrittenAnswer, by[172].handwrittenUnclear], ['B / C', true]);
+  check('184：手写的不当印的答案，挪到手写答案', [by[184].answer, by[184].handwrittenAnswer, by[184].handwrittenStruck], [null, 'C', 'D']);
   check('185：印的答案 D 留着，混进去的手写 B 挪走', [by[185].answer, by[185].handwrittenAnswer], ['D', 'B']);
-  check('170：没有手写的不动', pick(by[170]), ['Nearly twice ____ it is now.', null, null, null]);
+  check('170：没有手写的不动', pick(by[170]), ['Nearly twice ____ it is now.', null, null, null, false]);
   check('阅读原文里的批注去掉', v.sections[0].passage, 'Passage text goes on.');
 
-  check('识别提示词：手写的标【手写：…】、改过的用 → 连起来写清怎么改的、批注标【批注：…】',
-    ['【手写：A】', '【手写：B→A（红笔改）】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT.includes(x)), true);
+  check('识别提示词：一处手写一个【手写：…】、划掉的注（划掉）、批注标【批注：…】',
+    ['【手写：A】', '【手写：B（划掉）】【手写：A】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT.includes(x)), true);
+  check('识别提示词：哪个算数看划没划掉、不看颜色（前一版的"红笔黑笔要分清"拿掉了）',
+    /不看是什么颜色/.test(IMPORT_OCR_PROMPT) && /涂掉、打了叉/.test(IMPORT_OCR_PROMPT) && !/红笔/.test(IMPORT_OCR_PROMPT), true);
   check('识别提示词：两栏排的选项一行一行写、旁边一页和背面透过来的字不写',
     [/两栏/, /旁边一页/, /背面透过来/].every((r) => r.test(IMPORT_OCR_PROMPT)), true);
-  check('第二遍识别的提示词用同一套标记、同样不抄旁边一页和背面透过来的字（两遍比对时不因为写法不同报不一致）',
-    ['【手写：A】', '【手写：B→A（红笔改）】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT_ALT.includes(x))
+  check('第二遍识别的提示词用同一套标记、同样不看颜色、不抄旁边一页和背面透过来的字（两遍比对时不因为写法不同报不一致）',
+    ['【手写：A】', '【手写：B（划掉）】【手写：A】', '【批注：…】'].every((x) => IMPORT_OCR_PROMPT_ALT.includes(x))
+      && /不管是什么颜色/.test(IMPORT_OCR_PROMPT_ALT) && !/红笔/.test(IMPORT_OCR_PROMPT_ALT)
       && /旁边一页/.test(IMPORT_OCR_PROMPT_ALT) && /背面透过来/.test(IMPORT_OCR_PROMPT_ALT), true);
   const sp = splitPrompt({ subjectName: '公共英语', types: [{ code: 'single_choice', name: '单项选择', widget: 'choice' }], sectionTypes: [],
-    chunk: [{ pageNo: 1, text: '177. We never ____.  【手写：B→A（红笔改）】\nA) lose heart  B) lose our heart' }], prev: null });
-  check('拆题提示：手写的写 handwrittenAnswer、改过的连颜色照写、不写进 answer；批注不进题干选项',
-    [/【手写：…】.*handwrittenAnswer/, /照原样写「B→A（红笔改）」，括号里的颜色也写上/, /「A（红笔）」/, /手写的不写进 answer/, /【批注：…】.*不是答案/].every((r) => r.test(sp)), true);
-  check('识别提示词：只用红笔写的也注明「（红笔）」，红笔黑笔要分清', /【手写：A（红笔）】/.test(IMPORT_OCR_PROMPT) && /红笔、黑笔一定要分清/.test(IMPORT_OCR_PROMPT)
-    && /【手写：A（红笔）】/.test(IMPORT_OCR_PROMPT_ALT), true);
+    chunk: [{ pageNo: 1, text: '177. We never ____.  【手写：B（划掉）】【手写：A】\nA) lose heart  B) lose our heart' }], prev: null });
+  check('拆题提示：手写的写 handwrittenAnswer、几处的连（划掉）照写、不替人挑、不写进 answer；批注不进题干选项',
+    [/【手写：…】.*handwrittenAnswer/, /「B（划掉）；A」/, /不要替写的人挑/, /手写的不写进 answer/, /【批注：…】.*不是答案/].every((r) => r.test(sp)), true);
 }
 
-console.log('\n== 红笔写的答案当资料答案（用户 2026-12-19："红笔改正的答案直接采用吧"） ==');
+console.log('\n== 没划掉的手写答案当资料答案（用户 2026-12-20：按划没划掉认、不按颜色） ==');
 {
-  // 识别出的原文（照识别提示词的写法标手写）。模型拆题时把颜色丢了、有的干脆没写手写答案
+  // 识别出的原文（照识别提示词的写法标手写）。模型拆题时丢了（划掉）、有的只抄一处、有的干脆没写手写答案
   const page = [
-    '1. We never ____ when we meet with difficulties.  【手写：B→A（红笔改）】',
+    '1. We never ____ when we meet with difficulties.  【手写：B（划掉）】【手写：A】',
     'A) lose heart  B) lose our heart',
     'C) lose our hearts  D) lose hearts',
     '2. He traveled a great deal ____ most of his friends.  【手写：C】',
@@ -476,41 +507,57 @@ console.log('\n== 红笔写的答案当资料答案（用户 2026-12-19："红�
     'C) as did  D) did as',
     '3. Her only purpose in saying all that is to help you.',
     'A) To believe it or not to      C) To believe it or not',
-    'B) Believe it or not      D) Believe it or not to   【手写：B（红笔）】',
-    '4. Miss Nobel must be very popular ____ her pupils.  【手写：D→C（红笔改）】',
+    'B) Believe it or not      D) Believe it or not to   【手写：B】',
+    '4. Miss Nobel must be very popular ____ her pupils.  【手写：D（划掉）】【手写：C】',
     'A) by  B) at',
     'C) with  D) for',
-    '5. The doctor who ____ the surgery gave Bob a chance.  【手写：B→D（红笔改）】',
+    '5. The doctor who ____ the surgery gave Bob a chance.  【手写：B（划掉）】【手写：D】',
     'A) managed  B) made',
     'C) produced  D) performed',
-    '6. The defeated army had to ____ hastily.  【手写：C→A（黑笔改）】',
+    '6. The defeated army had to ____ hastily.  【手写：C】【手写：A】',
     'A) retreat  B) respond',
     'C) remove  D) retire',
+    '7. It is no use ____ over spilt milk.  【手写：B（划掉）】',
+    'A) cry  B) to cry',
+    'C) crying  D) cried',
+    '8. Not until midnight ____ home.  【手写：C→A（红笔改）】',
+    'A) did he come  B) he came',
+    'C) came he  D) he did come',
+    '9. Hardly had I arrived ____ it began to rain.  【手写：B（红笔，划掉）】【手写：D（黑笔）】',
+    'A) than  B) then',
+    'C) as  D) when',
   ].join('\n');
   const mk = (no, stem, extra = {}) => ({ no, questionType: 'single_choice', stem, options: ['A. 甲', 'B. 乙', 'C. 丙', 'D. 丁'],
-    answer: null, explanation: null, handwrittenAnswer: null, handwrittenFrom: null, handwrittenRed: false, pageNo: 1, doubt: null, ...extra });
+    answer: null, explanation: null, handwrittenAnswer: null, handwrittenStruck: null, handwrittenUnclear: false, pageNo: 1, doubt: null, ...extra });
   const results = [{ sections: [{ type: '单项选择', title: '', passage: null, printedCount: null, continues: false, questions: [
-    mk(1, 'We never ____ when we meet with difficulties.', { handwrittenAnswer: 'A', handwrittenFrom: 'B' }),   // 颜色丢了
+    mk(1, 'We never ____ when we meet with difficulties.', { handwrittenAnswer: 'B / A', handwrittenUnclear: true }),  // （划掉）丢了
     mk(2, 'He traveled a great deal ____ most of his friends.', { handwrittenAnswer: 'C' }),
     mk(3, 'Her only purpose in saying all that is to help you.'),                                              // 手写没写
-    mk(4, 'Miss Nobel must be very popular ____ her pupils.', { answer: 'C' }),                                // 印着答案、和红笔一样
+    mk(4, 'Miss Nobel must be very popular ____ her pupils.', { answer: 'C' }),                                // 印着答案、和手写的一样
     mk(5, 'The doctor who ____ the surgery gave Bob a chance.'),                                               // 答案表里是 B
-    mk(6, 'The defeated army had to ____ hastily.', { handwrittenAnswer: 'A', handwrittenFrom: 'C' }),
+    mk(6, 'The defeated army had to ____ hastily.', { handwrittenAnswer: 'A' }),                               // 只抄了一处
+    mk(7, 'It is no use ____ over spilt milk.', { handwrittenAnswer: 'B' }),                                   // （划掉）丢了
+    mk(8, 'Not until midnight ____ home.'),
+    mk(9, 'Hardly had I arrived ____ it began to rain.', { handwrittenAnswer: 'B' }),
   ] }], answerKey: [{ section: null, no: 5, answer: 'B', explanation: null, pageNo: 1 }], continuation: null }];
   const { sections } = assembleSplit(results, [{ pageNo: 1, text: page }], [{ code: 'single_choice', widget: 'choice' }]);
   const by = Object.fromEntries(sections[0].questions.map((x) => [x.no, x]));
-  const row = (x) => [x.answer, x.answerFromRed ?? false, x.handwrittenAnswer, x.handwrittenFrom, x.handwrittenRed];
-  check('1：模型丢了「（红笔改）」，按原文认出是红笔改的 → 资料答案用改后的 A', row(by[1]), ['A', true, 'A', 'B', true]);
-  check('2：黑笔写的不采用，只拿来比', row(by[2]), [null, false, 'C', null, false]);
-  check('3：模型没写手写答案，按原文找到选项后面那行的红笔 B → 采用', row(by[3]), ['B', true, 'B', null, true]);
-  check('4：印的答案和红笔一样：照旧、不记疑点', [...row(by[4]), by[4].doubt], ['C', false, 'C', 'D', true, null]);
-  check('5：答案表（印的）是 B、红笔改成 D：先按印的，记疑点说清两样', [by[5].answer, by[5].answerFromRed ?? false, /印的答案是「B」.*红笔写的是「D」/.test(by[5].doubt || '')], ['B', false, true]);
-  check('6：黑笔自己改的：取改后的 A 比，不采用', row(by[6]), [null, false, 'A', 'C', false]);
+  const row = (x) => [x.answer, x.answerFromHand ?? false, x.handwrittenAnswer, x.handwrittenStruck, x.handwrittenUnclear];
+  check('1：模型丢了「（划掉）」，按原文认出 B 划掉了 → 资料答案用 A', row(by[1]), ['A', true, 'A', 'B', false]);
+  check('2：只写了一个、没划掉（不管什么颜色）→ 采用', row(by[2]), ['C', true, 'C', null, false]);
+  check('3：模型没写手写答案，按原文找到选项后面那行的 B → 采用', row(by[3]), ['B', true, 'B', null, false]);
+  check('4：印的答案和手写的一样：照旧、不记疑点', [...row(by[4]), by[4].doubt], ['C', false, 'C', 'D', false, null]);
+  check('5：答案表（印的）是 B、手写没划掉的是 D：先按印的，记疑点说清两样',
+    [by[5].answer, by[5].answerFromHand ?? false, /印的答案是「B」.*手写（没划掉）的是「D」/.test(by[5].doubt || '')], ['B', false, true]);
+  check('6：两个都没划掉：不采用，记疑点说清是哪两个', [...row(by[6]), /手写了「C」和「A」，都没划掉/.test(by[6].doubt || '')], [null, false, 'C / A', null, true, true]);
+  check('7：唯一写的那个划掉了：没有手写答案，不采用（模型写的 B 不算）', row(by[7]), [null, false, null, 'B', false]);
+  check('8：前一版识别的页（「C→A（红笔改）」）照样认', row(by[8]), ['A', true, 'A', 'C', false]);
+  check('9：红笔写的划掉了、黑笔的没划：用黑笔的 D', row(by[9]), ['D', true, 'D', 'B', false]);
 
-  // 原文里这道题没有手写标记：模型写的照旧（不拿空的冲掉）
+  // 原文里这道题没有手写标记（Word 文档、模型自己读出来的）：模型写的手写答案照旧，没划掉也采用
   const plain = assembleSplit([{ sections: [{ type: '单项选择', questions: [mk(1, 'We never ____ when we meet with difficulties.', { handwrittenAnswer: 'B' })] }],
     answerKey: [], continuation: null }], [{ pageNo: 1, text: '1. We never ____ when we meet with difficulties.\nA) x  B) y' }], [{ code: 'single_choice', widget: 'choice' }]);
-  check('原文没有手写标记的：模型写的手写答案照旧', [plain.sections[0].questions[0].handwrittenAnswer, plain.sections[0].questions[0].answer], ['B', null]);
+  check('原文没有手写标记的：模型写的手写答案照旧、采用', [plain.sections[0].questions[0].handwrittenAnswer, plain.sections[0].questions[0].answer], ['B', 'B']);
 }
 
 console.log(`\n== 小结: ${pass} 通过, ${fail} 失败 ==`);

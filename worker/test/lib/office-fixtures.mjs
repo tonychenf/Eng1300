@@ -30,17 +30,35 @@ const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main
 
 function para(p) {
   if (typeof p === 'string') return `<w:p><w:r><w:t xml:space="preserve">${esc(p)}</w:t></w:r></w:p>`;
-  const num = p.numId ? `<w:pPr><w:numPr><w:ilvl w:val="${p.ilvl ?? 0}"/><w:numId w:val="${p.numId}"/></w:numPr></w:pPr>` : '';
+  // 段落属性按 schema 的先后：样式、编号、段距、段落标记的字格式（markBold：只有段落标记加粗，字不算加粗）
+  const ppr = [];
+  if (p.style) ppr.push(`<w:pStyle w:val="${p.style}"/>`);
+  if (p.numId) ppr.push(`<w:numPr><w:ilvl w:val="${p.ilvl ?? 0}"/><w:numId w:val="${p.numId}"/></w:numPr>`);
+  if (p.spaceBefore || p.spaceAfter) ppr.push(`<w:spacing${p.spaceBefore ? ` w:before="${p.spaceBefore}"` : ''}${p.spaceAfter ? ` w:after="${p.spaceAfter}"` : ''} w:line="276" w:lineRule="auto"/>`);
+  if (p.markBold) ppr.push('<w:rPr><w:b/></w:rPr>');
+  const pPr = ppr.length ? `<w:pPr>${ppr.join('')}</w:pPr>` : '';
   const pic = p.image ? '<w:r><w:drawing><wp:inline xmlns:wp="x"><wp:docPr id="1" name="图 1"/></wp:inline></w:drawing></w:r>' : '';
   const math = p.math ? `<m:oMath><m:r><m:t>${esc(p.math)}</m:t></m:r></m:oMath>` : '';
-  return `<w:p>${num}<w:r><w:t xml:space="preserve">${esc(p.text || '')}</w:t></w:r>${math}${pic}</w:p>`;
+  // 一段里几截格式不同的字：runs: [{ text, bold, boldOff, rStyle, oldBold }]（oldBold：修订前是加粗的，现在不是）
+  const rpr = (r) => {
+    const x = [];
+    if (r.rStyle) x.push(`<w:rStyle w:val="${r.rStyle}"/>`);
+    if (r.bold) x.push('<w:b/>');
+    if (r.boldOff) x.push('<w:b w:val="0"/>');
+    if (r.oldBold) x.push('<w:rPrChange w:id="1" w:author="x"><w:rPr><w:b/></w:rPr></w:rPrChange>');
+    return x.length ? `<w:rPr>${x.join('')}</w:rPr>` : '';
+  };
+  const run = (r) => `<w:r>${rpr(r)}<w:t xml:space="preserve">${esc(r.text || '')}</w:t></w:r>`;
+  const runs = p.runs ? p.runs.map(run).join('') : run({ text: p.text, bold: p.bold, rStyle: p.rStyle });
+  return `<w:p>${pPr}${runs}${math}${pic}</w:p>`;
 }
 
 /**
- * 拼一个 docx。body 一项一段：字符串、{ text, numId, ilvl, image, math }，或 { table: [[格, 格], …] }。
- * numbering: true 时带一份 numId=1 的"1. 2. 3."编号定义。
+ * 拼一个 docx。body 一项一段：字符串（'' 是空段落）、{ text, numId, ilvl, image, math, bold, style, rStyle, runs, spaceBefore, spaceAfter, markBold }，
+ * 或 { table: [[格, 格], …] }。
+ * numbering: true 时带一份 numId=1 的"1. 2. 3."编号定义。styles：styles.xml 里 <w:styles> 中间那段（测样式加粗）。
  */
-export function makeDocx(body, { numbering = false } = {}) {
+export function makeDocx(body, { numbering = false, styles = null } = {}) {
   const parts = body.map((b) => (b && b.table
     ? `<w:tbl>${b.table.map((row) => `<w:tr>${row.map((c) => `<w:tc>${para(c)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`
     : para(b))).join('');
@@ -52,6 +70,7 @@ export function makeDocx(body, { numbering = false } = {}) {
   if (numbering) {
     entries['word/numbering.xml'] = `<?xml version="1.0" encoding="UTF-8"?><w:numbering ${W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`;
   }
+  if (styles) entries['word/styles.xml'] = `<?xml version="1.0" encoding="UTF-8"?><w:styles ${W}>${styles}</w:styles>`;
   return zipBytes(entries);
 }
 

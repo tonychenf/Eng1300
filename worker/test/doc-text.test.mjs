@@ -1,7 +1,8 @@
 // Word / Excel → 一段一段的文字（src/import/doc-text.js，2026-12）。纯 node：文件在内存里现拼（test/lib/office-fixtures.mjs）。
 // 导入页在浏览器里调的是同一个函数，这里证明读出来的字对、顺序对、表格拼回一行、编号还原、图的位置标出来、
 // 老格式和太长的文件说清楚。
-import { documentPages, documentKind, chunkLines, sheetLines, DOC_LIMITS } from '../src/import/doc-text.js';
+import { documentPages, documentKind, chunkLines, sheetLines, DOC_LIMITS, isBoldLine } from '../src/import/doc-text.js';
+import { stripMarks } from '../src/lib/import-hand.js';
 import { makeDocx, makeXlsx, zipBytes, SAMPLE_DOCX_BODY, SAMPLE_XLSX_SHEETS } from './lib/office-fixtures.mjs';
 
 let pass = 0, fail = 0;
@@ -78,6 +79,53 @@ console.log('== 切段 ==');
   check('一行就超长：硬切成几段', long.map((p) => p.length), [DOC_LIMITS.pageChars, DOC_LIMITS.pageChars, 10]);
   const withHead = chunkLines(['a', 'b'], { head: 'H', softChars: 1, isStart: () => true });
   check('带表头的：每段开头都有表头', withHead, ['H\na', 'H\nb']);
+}
+
+console.log('== 加粗、空行（问答题的题目常加粗、题和题之间空一行，2026-12-20）==');
+{
+  const B = (body, opts) => documentPages('粗.docx', makeDocx(body, opts)).then((d) => d.pages.join('\n---\n').split('\n'));
+  const lines = await B([
+    { text: '1. 简述意义学习及其条件。', bold: true },
+    '答：有意义学习是……',
+    { runs: [{ text: '替代性强化', bold: true }, { text: '：观察者因看到榜样受强化而受到的强化。' }] },
+    { text: '只有段落标记加粗', markBold: true },
+    { runs: [{ text: '现在不粗、修订前粗的', oldBold: true }] },
+    { runs: [{ text: '九成以上加粗的一整段文字', bold: true }, { text: '，' }] },
+  ]);
+  check('整段加粗的行末尾标【加粗】', lines[0], '1. 简述意义学习及其条件。 【加粗】');
+  check('没加粗的、只有开头术语加粗的、只有段落标记加粗的、修订前才加粗的：都不标',
+    [lines[1], lines[2], lines[3], lines[4]].map(isBoldLine), [false, false, false, false]);
+  check('九成以上的字加粗（末尾一个标点没加粗）也算整段加粗', isBoldLine(lines[5]), true);
+  const styles = '<w:style w:type="paragraph" w:styleId="QHead"><w:rPr><w:b/></w:rPr></w:style>'
+    + '<w:style w:type="paragraph" w:styleId="QHead2"><w:basedOn w:val="QHead"/></w:style>'
+    + '<w:style w:type="paragraph" w:styleId="Plain"><w:basedOn w:val="QHead"/><w:rPr><w:b w:val="0"/></w:rPr></w:style>'
+    + '<w:style w:type="character" w:styleId="Strong"><w:rPr><w:b/></w:rPr></w:style>';
+  const st = await B([{ text: '样式加粗的题', style: 'QHead' }, { text: '基于加粗样式的题', style: 'QHead2' }, { text: '基于加粗、自己关掉的', style: 'Plain' },
+    { text: '用加粗字符样式的题', rStyle: 'Strong' }, { runs: [{ text: '段落样式加粗、字上关掉的', boldOff: true }], style: 'QHead' }], { styles });
+  check('加粗写在样式里的（段落样式、基于它的样式、字符样式）也认；样式关掉、字上关掉的不认',
+    st.map(isBoldLine), [true, true, false, true, false]);
+  const blank = await B(['', '', '一、简答题', '', '', '', { text: '1. 题一', bold: true }, '答一', '', '2. 题二', '答二', '', '']);
+  check('空段落留成空行：开头、末尾的去掉，连着几个只留一个', blank, ['一、简答题', '', '1. 题一 【加粗】', '答一', '', '2. 题二', '答二']);
+  const gap = await B([{ text: '一、简答题', spaceAfter: 240 }, '1. 题一', '答一', { text: '2. 题二', spaceBefore: 300 }, '答二']);
+  check('段距明显比别处大的地方也算空行', gap, ['一、简答题', '', '1. 题一', '答一', '', '2. 题二', '答二']);
+  const even = await B([{ text: '甲', spaceAfter: 240 }, { text: '乙', spaceAfter: 240 }, { text: '丙', spaceAfter: 240 }]);
+  check('每段段距都一样的不算（不然处处是空行）', even, ['甲', '乙', '丙']);
+  const sm = stripMarks('1. 简述意义学习及其条件。 【加粗】');
+  check('拆出来的题干里的【加粗】去掉、不当手写', [sm.text, sm.hands], ['1. 简述意义学习及其条件。', []]);
+}
+{
+  // 问答题的答案很长、里面的分点「1.」「2.」也像题号：只在题和题之间（空行后、加粗的行）断段，答案不切成两半
+  const essay = (n) => [`${n}. 简述第 ${n} 个问题。 【加粗】`, ...Array.from({ length: 6 }, (_, i) => `${i + 1}.第 ${i + 1} 个分点：${'答'.repeat(140)}`), ''];
+  const lines = [...essay(1), ...essay(2), ...essay(3), ...essay(4)];
+  const pages = chunkLines(lines, { blank: true });
+  check('（前提）切成了不止一段', pages.length > 1, true);
+  check('每段都从一道题（加粗那一行）开始、在空行处断开，答案里的分点没被切到下一段开头', pages.every((p) => /^\d+\. 简述/.test(p) && !/\n$/.test(p)), true);
+  check('一行都不丢、空行留着', pages.join('\n\n').split('\n'), lines.slice(0, -1));
+  const noBlank = chunkLines(lines.filter(Boolean).map((l) => l.replace(' 【加粗】', '')));
+  check('没有空行、没有加粗的（照旧）：攒够了在下一个像题号的行断开', noBlank.some((p) => /^\d+\.第/.test(p)), true);
+  const weak = chunkLines([...essay(1).slice(0, 1), ...Array.from({ length: 16 }, (_, i) => `${i + 1}.分点 ${'答'.repeat(140)}`)], { blank: true });
+  check('一道题的答案超过一段：到软上限和硬上限中间才在分点处断开', weak[0].length > DOC_LIMITS.softChars + (DOC_LIMITS.pageChars - DOC_LIMITS.softChars) / 2 - 200
+    && weak.every((p) => p.length <= DOC_LIMITS.pageChars), true);
 }
 
 console.log(`\n== 小结: ${pass} 通过, ${fail} 失败 ==`);

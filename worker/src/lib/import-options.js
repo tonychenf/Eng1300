@@ -8,7 +8,7 @@
 // 「选项不齐」照样报出来让人看。拆题合并时自动跑一遍（assembleSplit），已经在核对的草稿由核对页的按钮再跑一遍。
 import { QUESTION_START } from '../import/doc-text.js';
 import { optionLetters } from './import-checks.js';
-import { finalHandwriting } from './import-hand.js';
+import { readHandwriting } from './import-hand.js';
 
 const LETTERS = 'ABCDEFGH';
 const FULL = 'ＡＢＣＤＥＦＧＨ';
@@ -28,7 +28,7 @@ const KEY_LEN = 10;
  * 去掉空白、全角字母数字标点换成半角、弯引号换成直引号后的串，和每个字在原文里的位置。
  * 不用 NFKC：一页两三千字逐字 normalize 太费 CPU（Worker 免费档一次 10ms），要统一的只有全角 ASCII 这一段
  */
-function squashMap(text) {
+export function squashMap(text) {
   let s = '';
   const at = [];
   for (let i = 0; i < text.length; i++) {
@@ -107,8 +107,8 @@ export function optionsAfter(text, pos) {
   return best;
 }
 
-// 识别时标出来的手写、批注（IMPORT_OCR_PROMPT），以前替身写的「【手写】2=B」也算
-const MARK = /【\s*(?:手写|批注)[^】\n]*】(?:\s*\d+\s*=\s*\S+)?/g;
+// 识别时标出来的手写、批注（IMPORT_OCR_PROMPT），以前替身写的「【手写】2=B」也算；Word 里整段加粗标的【加粗】
+const MARK = /【\s*(?:手写|批注)[^】\n]*】(?:\s*\d+\s*=\s*\S+)?|【\s*加粗\s*】/g;
 const LABEL = new RegExp(`(?<=^|[\\s)）])[(（]?([${LETTERS}${FULL}])\\s*[.．、:：)）]`, 'gmu');
 
 /** 区域里所有像选项标号的地方，按出现先后 */
@@ -178,7 +178,7 @@ function render(region, segs) {
   }
   return options;
 }
-const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
+export const lineEndOf = (s, from) => { const n = s.indexOf('\n', from); return n < 0 ? s.length : n; };
 
 /** 选项是不是齐的：至少两个，标号从 A 起挨着、不缺不重 */
 export function optionsComplete(options) {
@@ -230,7 +230,7 @@ export function fillOptionsFromSource(sections, pages, types) {
  * 找不到再看前后一页（一批几页时模型偶尔写错页号）。
  * @returns { ordered: 按页序的页, find(q) → { i: 第几页, pos: 题干在那页原文里的下标 } | null }
  */
-function sourceLocator(pages) {
+export function sourceLocator(pages) {
   const ordered = [...pages].filter((p) => p && typeof p.text === 'string').sort((a, b) => a.pageNo - b.pageNo);
   const idx = new Map(ordered.map((p, i) => [p.pageNo, i]));
   const maps = new Map();
@@ -257,10 +257,10 @@ function sourceLocator(pages) {
 const HAND_MARK = /【\s*手写\s*[:：]?\s*([^】\n]*)】/g;
 
 /**
- * 书上手写的答案按原文读（2026-12-19）。识别时手写的标成「【手写：…】」写在题号那一行末尾（有时写在选项那几行后面）；
- * 拆题的模型转述时常把括号里的颜色丢掉（「B→A（红笔改）」写成「B→A」），甚至整个不写——
- * 而红笔写的要当资料答案采用（adoptRedAnswers），颜色不能丢。所以按题干在原文里找到这道题，
- * 读它到下一题之前的【手写：…】：有就以原文为准（模型写的不一样也按原文），几处的取最后一处（改过的、红笔的在后）；没有就不动。
+ * 书上手写的答案按原文读（2026-12-19）。识别时手写的一处一个「【手写：…】」写在题号那一行末尾（有时写在选项那几行后面），
+ * 划掉的注「（划掉）」。拆题的模型转述时常只抄一处、把「（划掉）」丢掉，甚至整个不写——
+ * 而没划掉的那个要当资料答案采用（adoptHandAnswers），哪个划掉了不能丢。所以按题干在原文里找到这道题，
+ * 读它到下一题之前的全部【手写：…】（readHandwriting）：有就以原文为准（模型写的不一样也按原文）；没有就不动。
  * @returns 按原文改了的题数
  */
 export function handFromSource(sections, pages) {
@@ -278,12 +278,12 @@ export function handFromSource(sections, pages) {
         if (QUESTION_START.test(text.slice(end + 1, eol))) break;
         end = eol;
       }
-      const marks = [...text.slice(hit.pos, end).matchAll(HAND_MARK)].map((m) => finalHandwriting(m[1])).filter((h) => h.answer);
-      if (!marks.length) continue;
-      const h = marks[marks.length - 1];
+      const bodies = [...text.slice(hit.pos, end).matchAll(HAND_MARK)].map((m) => m[1]).filter((b) => b.trim());
+      if (!bodies.length) continue;
+      const h = readHandwriting(bodies);
       q.handwrittenAnswer = h.answer;
-      q.handwrittenFrom = h.from;
-      q.handwrittenRed = h.red;
+      q.handwrittenStruck = h.struck;
+      q.handwrittenUnclear = h.unclear;
       changed++;
     }
   }
