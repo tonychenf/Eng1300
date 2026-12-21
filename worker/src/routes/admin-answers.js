@@ -35,7 +35,7 @@ function currentAnswer(q, items) {
 }
 
 async function loadExam(db, examId) {
-  const exam = await db.prepare('SELECT exam_id, label, course_code FROM exams WHERE exam_id = ?').bind(examId).first();
+  const exam = await db.prepare('SELECT exam_id, label, course_code, status FROM exams WHERE exam_id = ?').bind(examId).first();
   if (!exam) return null;
   const { results: qs } = await db.prepare(
     `SELECT q.question_id, q.ord, q.section_type, q.question_type, q.stem, q.options, q.answer, q.answer_explanation,
@@ -93,7 +93,8 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
   const book = data.qs.filter((q) => q.book_answer);
   const bookSame = book.filter((q) => sameAnswer(q.book_answer, currentAnswer(q, data.itemsBy.get(q.question_id) || []))).length;
   return c.json({
-    exam: { examId: data.exam.exam_id, label: data.exam.label },
+    // status：核完之后页面上给「发布」还是说「已发布」（逐题核对的最后一步，2026-12-21）
+    exam: { examId: data.exam.exam_id, label: data.exam.label, status: data.exam.status },
     total: data.qs.length, confirmed, flagged, rest,
     bookCompare: book.length ? { compared: book.length, same: bookSame, rate: bookSame / book.length } : null,
   });

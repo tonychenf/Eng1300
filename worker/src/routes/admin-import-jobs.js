@@ -366,15 +366,42 @@ importJobsRouter.post('/jobs/:id/questions/marks', async (c) => {
   return c.json({ ok: true, deleted: job.draft.deleted });
 });
 
+// 可疑处处理了没有：逐条点的记在草稿的 resolved 里，整页点「这页没问题」的记在 import_pages.reviewed。
+// POST /jobs/:id/issues/resolve { ids, resolved = true }：resolved: false 是撤销（逐题核对的撤销、上一题里重新标成要看）
 importJobsRouter.post('/jobs/:id/issues/resolve', async (c) => {
   const db = c.env.DB;
   const job = await loadJob(db, c.req.param('id'));
   if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
   if (job.status !== '待核对' || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}`);
   const body = await c.req.json().catch(() => ({}));
-  const ids = Array.isArray(body.ids) ? body.ids : [];
+  const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
   if (!ids.length) return bad(c, 400, 'invalid_request', '要给出可疑处的 id');
-  job.draft.resolved = [...new Set([...(job.draft.resolved || []), ...ids.map(String)])];
+  if ('resolved' in body && typeof body.resolved !== 'boolean') return bad(c, 400, 'invalid_request', 'resolved 只能是 true（处理了）/ false（撤销）');
+  if (body.resolved === false) {
+    // 撤销「没问题」（逐题核对的撤销条、上一题里的「重新标成要看」）。这一页整页点过「这页没问题」的，
+    // 那一页的可疑处是按页算处理了的：把这一页别的可疑处改成逐条记着，再撤掉整页的标记——只撤要撤的这几条
+    const { results: pages } = await db.prepare(
+      `SELECT p.page_no, p.printed_page, p.status, p.text, p.issues_json, p.reviewed, p.error, ${PAGE_SOURCE_COLS}
+         FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
+    ).bind(job.job_id).all();
+    const all = issuesOf(job, pages, await subjectTypes(db, job.subject_id));
+    const drop = new Set(ids);
+    const okPages = new Set(pages.filter((p) => p.reviewed).map((p) => p.page_no));
+    const unpage = new Set(all.filter((i) => drop.has(i.id) && i.pageNo != null && okPages.has(i.pageNo)).map((i) => i.pageNo));
+    const keep = all.filter((i) => unpage.has(i.pageNo) && i.resolved && !drop.has(i.id)).map((i) => i.id);
+    job.draft.resolved = [...new Set([...(job.draft.resolved || []), ...keep])].filter((id) => !drop.has(id));
+    const stmts = [db.prepare(`UPDATE import_jobs SET draft_json = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '待核对'`)
+      .bind(JSON.stringify(job.draft), job.job_id)];
+    // 页的标记和草稿同一个守卫：任务刚被入库、放弃了的，两样都不动
+    for (const no of unpage) {
+      stmts.push(db.prepare(`UPDATE import_pages SET reviewed = 0 WHERE job_id = ? AND page_no = ?
+          AND EXISTS (SELECT 1 FROM import_jobs WHERE job_id = ? AND status = '待核对')`).bind(job.job_id, no, job.job_id));
+    }
+    const r = await db.batch(stmts);
+    if (!r[0].meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
+    return c.json({ ok: true, resolved: job.draft.resolved.length, pagesUnreviewed: [...unpage] });
+  }
+  job.draft.resolved = [...new Set([...(job.draft.resolved || []), ...ids])];
   await saveDraft(db, job.job_id, job.draft, '待核对');
   return c.json({ ok: true, resolved: job.draft.resolved.length });
 });
