@@ -523,13 +523,13 @@ function Review(props) {
       {optionIssues ? (
         <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
           <span className="small">{optionIssues} 道选择题的选项不齐</span>
-          <button className="btn sm" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
+          <button className="btn" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
         </div>
       ) : null}
       {manyIssues ? (
         <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="settle-choices-row">
           <span className="small">{manyIssues} 道选择题的题型和资料对不上（写着多选、或者答案有几个字母）</span>
-          <button className="btn sm" data-testid="settle-choices" disabled={Boolean(busy)} onClick={settleChoices}>都按资料改题型</button>
+          <button className="btn" data-testid="settle-choices" disabled={Boolean(busy)} onClick={settleChoices}>都按资料改题型</button>
         </div>
       ) : null}
     </>
