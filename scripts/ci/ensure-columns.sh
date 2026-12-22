@@ -31,12 +31,18 @@ d1() { npx wrangler d1 execute "$D1_NAME" "$MODE" $FLAGS "$@"; }
 # 线上每次部署多花好几分钟。列清单本来一次就能全拿到。
 declare -A TABLE_COLS
 load_cols() {
-  local t="$1" out
+  local t="$1" out="" i ok=0
   [ -n "${TABLE_COLS[$t]+x}" ] && return
-  out=$(d1 --json --command "SELECT name FROM pragma_table_info('$t')" 2>/dev/null \
-        | jq -r '.[0].results[]?.name' 2>/dev/null)
-  # 表不存在和表没有列在 pragma 上是一个结果（都是空），而后者不存在，
-  # 所以空就当"这张表还没有"。
+  # 没读到和"表还不存在"（读到了、一列都没有）是两回事。以前命令失败也落成空，照样往下走：这张表的列一个都不补、
+  # 脚本照样通过（2026-12-22 全套回归时撞上一次，exam_parsing_notes 被当成还不存在）。多试两次，还不行就停
+  for i in 1 2 3; do
+    [ "$i" = 1 ] || sleep "${ENSURE_RETRY_SLEEP:-3}"
+    out=$(d1 --json --command "SELECT name FROM pragma_table_info('$t')" 2>/dev/null) \
+      && jq -e '.[0].results | type == "array"' >/dev/null 2>&1 <<< "$out" && { ok=1; break; }
+  done
+  # 在主 shell 里读的（见下面那个循环），exit 停得掉整个脚本
+  [ "$ok" = 1 ] || { echo "  !! 读不到 $t 的列清单（试了 3 次），中止：$(head -c 200 <<< "$out")"; exit 1; }
+  out=$(jq -r '.[0].results[].name' <<< "$out")
   if [ -z "$out" ]; then TABLE_COLS[$t]=""; else TABLE_COLS[$t]="|$(printf '%s' "$out" | tr '\n' '|')|"; fi
 }
 has_table() { load_cols "$1"; [ -n "${TABLE_COLS[$1]}" ] && echo 1; }

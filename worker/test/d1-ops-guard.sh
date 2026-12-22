@@ -70,6 +70,13 @@ case "${FAKE_NPX_MODE:-}" in
       split("\n") | map(select(length > 0)) | map({results: [{q: .}], success: true})
       | if $m == "chunks-short" then .[1:] else . end'
     exit 0 ;;
+  cols-flaky|cols-down)
+    # 补列脚本读列清单：每张表都回"一列都没有"（= 还没建）。cols-flaky：第 1 次读 users 像忙的时候那样失败；cols-down：读 users 一直失败
+    case "$*" in *"pragma_table_info('users')"*)
+      echo x >> "$FAKE_NPX_LOG.users"
+      if [ "$FAKE_NPX_MODE" = cols-down ] || [ "$(grep -c x "$FAKE_NPX_LOG.users")" = 1 ]; then echo '{"error":{"text":"database is locked: SQLITE_BUSY"}}'; exit 1; fi ;;
+    esac
+    echo '[{"results":[],"success":true,"meta":{}}]'; exit 0 ;;
 esac
 echo "假 npx：不该调到 wrangler" >&2
 exit 1
@@ -241,6 +248,12 @@ check "读到 wrangler.toml 里的库名" "$(bash "$CI/d1-name.sh")" \
   "$(grep -E '^database_name' "$ROOT_DIR/wrangler.toml" | head -1 | sed -E 's/.*"([^"]*)".*/\1/')"
 printf 'name = "x"\n' > "$T/bad.toml"
 WRANGLER_TOML="$T/bad.toml" bash "$CI/d1-name.sh" > /dev/null 2>&1; check "没有 database_name：失败，不给默认值" "$?" "1"
+
+echo
+echo "== ensure-columns.sh：没读到列清单，不能当成"这张表还不存在" =="
+cols() { rm -f "$FAKE_NPX_LOG.users"; FAKE_NPX_MODE=$1 ENSURE_RETRY_SLEEP=0 PATH="$FAKE_PATH" bash "$CI/ensure-columns.sh" --local > "$T/c.log" 2>&1; echo $?; }
+check "一直读不到 users：退出码 1、点名是哪张表、带上原话" "$(cols cols-down)/$(grep -c '读不到 users 的列清单.*SQLITE_BUSY' "$T/c.log")/$(grep -c 'users 还不存在' "$T/c.log")" "1/1/0"
+check "只失败一次：再读就好了，照常往下走（空库里每张表都还没有）" "$(cols cols-flaky)/$(grep -c x "$FAKE_NPX_LOG.users")/$(grep -c 'users 还不存在' "$T/c.log")" "0/2/1"
 
 echo
 echo "== d1-drill.sh：运行编号不对就不开始（一个接口请求都没发） =="
