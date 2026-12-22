@@ -6,6 +6,7 @@
 // AI 那步的结果没显示，全都测不到。
 import { chromium } from 'playwright';
 import { chromePath } from './lib/chrome.mjs';
+import { retireAll } from './lib/retire-all.mjs';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
@@ -241,6 +242,7 @@ try {
       check(`${label}｜另外两章还在列表里`,
         await page.locator('table.table td', { hasText: '浏览器实测' }).count(), 2);
     }
+    if (label !== 'PC') await retireAll(page, gid);
 
     await ctx.close();
   }

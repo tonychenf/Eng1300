@@ -987,6 +987,11 @@ tr.last-seen { box-shadow: none; background: var(--primary-tint); }
 /* 标记删除的题：灰掉、只留一行和"撤销"（入库时才真的删掉） */
 .import-q.marked { border-style: dashed; background: var(--line-soft); color: var(--muted); }
 .import-q.marked .import-q-stem { text-decoration: line-through; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+/* 题库里已经有的题（2026-12-22）：一行一道，右边「还是要加」；手机上按钮不把题面挤没 */
+.dup-list summary { cursor: pointer; min-height: var(--tap); display: flex; align-items: center; color: var(--primary); }
+.dup-list ul { list-style: none; margin: 0; padding: 0; max-height: 360px; overflow: auto; }
+.dup-list li { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.dup-list li .btn { flex: none; }
 .import-pick { display: inline-flex; align-items: center; gap: 6px; min-height: var(--tap); cursor: pointer; }
 .import-pick input { width: 20px; height: 20px; }
 .import-batch { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 10px; border-radius: 8px; background: var(--primary-tint); }

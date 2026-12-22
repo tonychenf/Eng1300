@@ -4,6 +4,7 @@
 import { mkdirSync } from 'node:fs';
 import { chromium } from 'playwright';
 import { chromePath } from './lib/chrome.mjs';
+import { retireAll } from './lib/retire-all.mjs';
 import { TRUTH_PAGES } from '../src/ocr-bench/truth-data.js';
 import { makeDocx, makeXlsx, SAMPLE_DOCX_BODY, SAMPLE_XLSX_SHEETS } from './lib/office-fixtures.mjs';
 
@@ -381,6 +382,8 @@ try {
     check(`${label}｜下载核对单：Markdown、每题一行`, `${/\.md$/.test(dl.suggestedFilename())}/${md.startsWith('# 答案核对单')}/${md.split('\n').filter((l) => /^\| (?!题 |---)/.test(l)).length}`, `true/true/${NC}`);
     // 第 2 题（逐题核对里改过题干的那道）：点选项 B 真的把答案改成了 B、确认了（不只是撤销条上这么写）
     check(`${label}｜核对单里第 2 题的答案是 B、已确认`, md.split('\n').some((l) => l.includes('改过的题干') && l.includes('| B | 已确认 |')), true);
+
+    if (width !== 1280) await retireAll(page, page.url().match(/\/admin\/bank\/([^/]+)\/answers/)[1]);
 
     // ---- Word / Excel（2026-12）：只在 PC 宽度走一遍。读成文字、不用识别，资料上的答案读进核对页，入库后按资料出答案 ----
     if (width === 1280) {

@@ -14,7 +14,8 @@
 //    不打这个标记的话，下一次部署会把这一章连同已录的答案一起清掉。
 import { Hono } from 'hono';
 import { resolvePipeline } from '../import/index.js';
-import { planGroupImport } from '../import/group-import.js';
+import { planGroupImport, withoutDropped } from '../import/group-import.js';
+import { dropDuplicates } from '../lib/bank-dup.js';
 import { budgetStatus } from '../lib/ai-budget.js';
 import { audit } from '../lib/audit.js';
 import { ITEM_KINDS } from '../lib/question-items.js';
@@ -41,6 +42,10 @@ export const ANSWER_GEN_PER_REQUEST = 20;
 
 const bad = (c, status, error, message, extra = {}) =>
   c.json({ error, message, ...extra }, status);
+
+/** 整份都在题库里了：不建一个空的内容组，说清楚就行。 */
+const allDuplicates = (c, duplicates) => bad(c, 422, 'all_duplicates',
+  `这份文件里的 ${duplicates.reduce((n, d) => n + d.ids.length, 0)} 道题，题库里都已经有了，没有要加的`, { duplicates });
 
 /** 题库文件导入的默认内容组编号：学科码-北京日期-当天序号（P1-A5）。不从文件名转写：中文文件名转出来是空的。 */
 async function autoGroupId(db, subjectCode) {
@@ -70,6 +75,8 @@ importRouter.post('/import', async (c) => {
   const label = (c.req.query('label') || '').trim();
   const filename = (c.req.query('filename') || '').trim() || null;
   const dryRun = c.req.query('dryRun') === '1';
+  // 题库里已经有的题（题目、答案都一样）默认不再加（2026-12-22）；人看过名单说"也加进去"才带 keepDup=1
+  const keepDup = c.req.query('keepDup') === '1';
   let orderKey = c.req.query('orderKey') == null || c.req.query('orderKey') === '' ? NaN : Number(c.req.query('orderKey'));
 
   if (!subjectCode) return bad(c, 400, 'invalid_request', '缺少 subjectCode');
@@ -158,13 +165,14 @@ importRouter.post('/import', async (c) => {
     try {
       plan = await planGroupImport(db, {
         subject, courseCode, bytes: body, groupId, label, orderKey, filename,
-        uploadedBy: me?.username || `user:${me?.id ?? '?'}`,
+        uploadedBy: me?.username || `user:${me?.id ?? '?'}`, skipDuplicates: !keepDup,
       });
     } catch (e) {
       return bad(c, 422, e.code || 'parse_failed', e.message || String(e));
     }
     const summary = { subjectCode, ...plan.summary };
     if (dryRun) return c.json({ ok: true, dryRun: true, ...summary });
+    if (!summary.questions) return allDuplicates(c, summary.duplicates);
     for (let i = 0; i < plan.statements.length; i += BATCH) {
       await db.batch(plan.statements.slice(i, i + BATCH));
     }
@@ -205,21 +213,35 @@ importRouter.post('/import', async (c) => {
     return bad(c, 422, 'bad_item_kind', `解析出了不认识的得分单元类型：${[...new Set(badKinds)].join('、')}`);
   }
 
+  // 题库里已经有的不再加。Word 里没有答案（答案入库后再出），题干、选项一样就算同一道
+  let duplicates = [];
+  let similar = [];
+  if (!keepDup) {
+    const r = await dropDuplicates(db, subject.subject_id, group.sections);
+    ({ duplicates, similar } = r);
+    group.sections = r.sections;
+    group.parsingNotes = withoutDropped(group.parsingNotes || [], r.droppedOrders);
+  }
+  const addQ = group.sections.flatMap((s) => s.questions);
+
   // 没有考点的题进不了练习（按考点抽题）。这不拦，但要说——
   // 录完答案发布了却抽不到，比上传时被拒更难查。
-  const noTags = allQ.filter((q) => !(q.knowledgePoints || []).length).length;
+  const noTags = addQ.filter((q) => !(q.knowledgePoints || []).length).length;
 
   const summary = {
     subjectCode, courseCode, groupId, label, orderKey,
-    questions: parsed.stats.questions,
-    blanks: parsed.stats.blanks,
+    // 要加进去的（去掉了题库里已有的）；段落数是整份文件的
+    questions: addQ.length,
+    blanks: addQ.reduce((n, q) => n + (q.items || []).filter((it) => it.kind === 'BLANK').length, 0),
     paragraphs: parsed.stats.paragraphs,
-    perSection: parsed.stats.perSection,
+    perSection: group.sections.map((s) => ({ type: s.type, count: s.questions.length })),
+    duplicates, similar,
     parsingNotes: group.parsingNotes,
     questionsWithoutTags: noTags,
     answerState: group.answerState,
   };
   if (dryRun) return c.json({ ok: true, dryRun: true, ...summary });
+  if (!addQ.length) return allDuplicates(c, duplicates);
 
   // ---- 落库 ----
   const st = [];

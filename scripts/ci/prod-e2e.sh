@@ -53,8 +53,9 @@ if [ "$(echo "$SETTINGS" | jq -r '.settings.TEXT_PARSING.hasKey // false')" != "
 else
   echo "     文字解析的模型：$(echo "$SETTINGS" | jq -r '.settings.TEXT_PARSING.model')"
   LABEL=$(jq -rn --arg s '线上实测探针（跑完自动删除）' '$s|@uri')
+  # 样本是从生化第 1 章摘的，题库里本来就有：不带 keepDup 的话四道全当重复的、一道都不加
   UP=$(curl -sS -m 60 -X POST \
-    "$WORKER_URL/api/admin/bank/import?subjectCode=biochem&groupId=$GID&label=$LABEL&orderKey=9999&filename=prod-e2e-sample.docx" \
+    "$WORKER_URL/api/admin/bank/import?subjectCode=biochem&groupId=$GID&label=$LABEL&orderKey=9999&filename=prod-e2e-sample.docx&keepDup=1" \
     "${A[@]}" -H 'Content-Type: application/octet-stream' --data-binary "@$SAMPLE")
   check "样本上传成功" "$(echo "$UP" | jq -r '.ok // false')" "true"
   # 4 道、2 个空是样本本身的内容（生成脚本里核过），线上解析出别的数就是 Worker 里解析走样了

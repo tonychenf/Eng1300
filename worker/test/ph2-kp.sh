@@ -164,10 +164,10 @@ printf '%s\n' "${LINE/\'$ORIG_Q\'/\'$OTHER_Q\'}" > "$WORK/attach.sql"
 check "（前提）挑到的那句写的是 A 的名字和编号" "$(grep -c "短语与固定搭配" "$WORK/attach.sql")/$(grep -c "pe-voc-03" "$WORK/attach.sql")" "1/1"
 npx wrangler d1 execute "$D1_NAME" --local --file="$WORK/attach.sql" >/dev/null 2>&1 && R=ok || R=fail
 check "种子里写着 A 的那句：执行成功、挂到了 B" "$R/$(one "SELECT GROUP_CONCAT(tag_id) FROM question_knowledge_points WHERE question_id = '$OTHER_Q' AND tag_id IN ('pe-voc-01', 'pe-voc-03');")" "ok/pe-voc-01"
-# 后台导入题库文件（第一期 json-direct）：题目考点写 A 的名字
+# 后台导入题库文件（第一期 json-direct）：题目考点写 A 的名字。题是种子里就有的，带 keepDup 才加得进去
 jq '.sections = [.sections[0] | .questions = (.questions[:2] | map(.knowledgePoints = ["词汇/短语与固定搭配"]))]' "$PE_DIR/groups/pubeng-mc1.json" > "$WORK/kp-up.json"
 check "后台导入一个写着 A 名字的文件 → 200" \
-  "$(curl -s -o "$WORK/up.json" -w '%{http_code}' -X POST "$BASE/admin/bank/import?subjectCode=pubeng&filename=kp-up.json" -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/octet-stream' --data-binary @"$WORK/kp-up.json")" "200"
+  "$(curl -s -o "$WORK/up.json" -w '%{http_code}' -X POST "$BASE/admin/bank/import?subjectCode=pubeng&filename=kp-up.json&keepDup=1" -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/octet-stream' --data-binary @"$WORK/kp-up.json")" "200"
 G=$(jq -r '.groupId' "$WORK/up.json")
 check "导进来的 2 道挂到 B，没有按旧名字新建考点" \
   "$(one "SELECT COUNT(*) FROM question_knowledge_points x JOIN questions q ON q.question_id = x.question_id WHERE q.exam_id = '$G' AND x.tag_id = 'pe-voc-01';")/$(one "SELECT COUNT(*) FROM knowledge_points WHERE subject_id = $SID AND name = '短语与固定搭配';")" "2/0"

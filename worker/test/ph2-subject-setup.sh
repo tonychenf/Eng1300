@@ -199,7 +199,10 @@ check "来源记成 UPLOAD（可整组删除）" "$(one "SELECT origin FROM exam
 check "考点按学科挂上了（每道题都有考点）" \
   "$(one "SELECT COUNT(*) FROM questions q WHERE q.exam_id = '$G1' AND NOT EXISTS (SELECT 1 FROM question_knowledge_points x WHERE x.question_id = q.question_id);")" \
   "$(jq '[.sections[].questions[] | select((.knowledgePoints // []) | length == 0)] | length' "$TEST2")"
-check "再传一次 → 编号 -2、排序键 20" "$(up pecopy "$TEST2" '')/$(jq -r '.groupId' "$WORK/up.json")/$(jq -r '.orderKey' "$WORK/up.json")" "200/pecopy-$TODAY-2/20"
+# 同一份再传一次（2026-12-22 起，题目、答案都一样的不再加）：整份都有了，说清楚、不建空的内容组
+check "再传一次 → 422 all_duplicates，列出 $N_FILE 道，一行都没写" \
+  "$(up pecopy "$TEST2" '')/$(jq -r '.error' "$WORK/up.json")/$(jq '[.duplicates[].ids | length] | add' "$WORK/up.json")/$(one "SELECT COUNT(*) FROM exams WHERE course_code = 'pecopy-main';")" "422/all_duplicates/$N_FILE/1"
+check "说了照样加（keepDup=1）→ 编号 -2、排序键 20" "$(up pecopy "$TEST2" '&keepDup=1')/$(jq -r '.groupId' "$WORK/up.json")/$(jq -r '.orderKey' "$WORK/up.json")" "200/pecopy-$TODAY-2/20"
 G2=$(jq -r '.groupId' "$WORK/up.json")
 check "传进没声明这些题型的学科（通用课）→ 422 question_type_not_declared" "$(up gen01 "$TEST2" '')/$(jq -r '.error' "$WORK/up.json")" "422/question_type_not_declared"
 echo '{不是 json' > "$WORK/bad.json"
@@ -300,7 +303,7 @@ check "后台首页的清单里有这门课" "$(A "$BASE/admin/checklists" | jq 
 # 一键发布分批：造 6 个只有 1 道题的小组
 jq '.sections = [.sections[0] | .questions = [.questions[0]]] | .answerState = "已确认" | .answerSource = "MANUAL"
     | .sections[0].questions[0].answerState = "已确认"' "$TEST2" > "$WORK/mini.json"
-for i in 1 2 3 4 5 6; do up pecopy "$WORK/mini.json" '' >/dev/null; done
+for i in 1 2 3 4 5 6; do up pecopy "$WORK/mini.json" '&keepDup=1' >/dev/null; done
 check "6 组待发布：第一批发 5 组、剩 1" \
   "$(code -X POST "$BASE/admin/subjects/$CP_ID/publish-all" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.published | length)/\(.remaining)"' "$WORK/last.json")" "200/5/1"
 check "第二批发完" \

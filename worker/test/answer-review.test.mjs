@@ -1,5 +1,6 @@
 // 批量核答案的纯函数（改进阶段 2 第三期 D）：答案算不算一样、疑点怎么排、答案页识别结果怎么读、AI 回的把握和题面问题怎么收。纯 node。
-import { sameAnswer, reviewRank, parseAnswerPage, pointsNotIn } from '../src/routes/admin-answers.js';
+import { sameAnswer, reviewRank, parseAnswerPage } from '../src/routes/admin-answers.js';
+import { pointsNotIn } from '../src/lib/answer-points.js';
 import { shapeFlags } from '../src/lib/ai-answer.js';
 
 let pass = 0, fail = 0;
