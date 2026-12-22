@@ -209,6 +209,15 @@ check "第 2 题改成 B 并确认 → 200" "$(code -X PATCH "$BASE/admin/bank/q
 check "第 5 题点「对」（保留 A）→ 200" "$(code -X PATCH "$BASE/admin/bank/questions/$(qid_of 5)" -H "Authorization: Bearer $ADMIN" -d '{"answerState":"已确认"}')" "200"
 queue "$EXAM" > "$WORK/q.json"
 check "剩下有疑点的只有第 8 题，其余只剩第 12 题" "$(jq -r '"\([.flagged[].ord] | join(","))/\([.rest[].ord] | join(","))"' "$WORK/q.json")" "8/12"
+# 逐题核对页上的「撤销」（2026-12-21）：把这一下改回去——答案、答案状态都回到改之前
+check "撤销第 2 题（答案改回 A、退回待核）→ 200，它回到有疑点的队列里、确认人清掉" \
+  "$(code -X PATCH "$BASE/admin/bank/questions/$(qid_of 2)" -H "Authorization: Bearer $ADMIN" -d '{"answer":"A","answerState":"待核"}')/$(queue "$EXAM" | jq -r '[.flagged[].ord] | join(",")')/$(one "SELECT IFNULL(answer_reviewed_by, '空') FROM questions WHERE question_id = '$(qid_of 2)';")" "200/8,2/空"
+A -X PATCH "$BASE/admin/bank/questions/$(qid_of 2)" -d '{"answer":"B","answerState":"已确认"}' >/dev/null
+# 核完之后页面上给「发布」还是说已发布：队列带着这一章的发布状态
+ST0=$(one "SELECT status FROM exams WHERE exam_id = '$EXAM';")
+check "队列带着发布状态：没发布时和库里一样（不是已发布）；发布 → 200 之后是已发布；撤回又回去" \
+  "$([ "$ST0" != 已发布 ] && echo 没发布)/$(queue "$EXAM" | jq -r '.exam.status')/$(code -X POST "$BASE/admin/bank/exams/$EXAM/publish" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.exam.status')/$(code -X POST "$BASE/admin/bank/exams/$EXAM/unpublish" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.exam.status')" \
+  "没发布/$ST0/200/已发布/200/$ST0"
 
 echo
 echo "== 删内容组：疑点一起删 =="

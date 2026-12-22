@@ -179,6 +179,33 @@ IDS=$(jq -c '[.issues[] | select(.resolved | not) | select(.rule != "garbled") |
 check "逐条点没问题 → 200" "$(code -X POST "$BASE/admin/import/jobs/$JOB/issues/resolve" -H "Authorization: Bearer $ADMIN" -d "{\"ids\":$IDS}")" "200"
 check "乱码那条没点：还剩可疑" "$(A "$BASE/admin/import/jobs/$JOB" | jq -r '.pendingIssues > 0')" "true"
 check "第 2 张点「这页没问题」→ 可疑处清零" "$(code -X POST "$BASE/admin/import/jobs/$JOB/pages/2/ok" -H "Authorization: Bearer $ADMIN")/$(A "$BASE/admin/import/jobs/$JOB" | jq -r '.pendingIssues')" "200/0"
+
+echo
+echo "== 撤销「没问题」（逐题核对的撤销、上一题）：整页点过的那一页只撤这一条，别的照样算处理了 =="
+A "$BASE/admin/import/jobs/$JOB" > "$WORK/ok.json"
+GID=$(jq -r '[.issues[] | select(.rule == "garbled")][0].id' "$WORK/ok.json")
+GP=$(jq -r '[.issues[] | select(.rule == "garbled")][0].pageNo' "$WORK/ok.json")
+GN=$(jq -r --argjson p "$GP" '[.issues[] | select(.pageNo == $p)] | length' "$WORK/ok.json")
+# 这一页的另一条（整页的标记撤了之后，它是逐条记着的）
+RID=$(jq -r --arg g "$GID" --argjson p "$GP" '[.issues[] | select(.pageNo == $p and .id != $g)][0].id' "$WORK/ok.json")
+check "（前提）乱码那条在整页点过的第 2 张、那一页还有别的可疑处；全都算处理了" \
+  "$GP/$([ "$GN" -gt 1 ] && echo 多条)/$([ "$RID" != null ] && echo 有)/$(jq -r '"\(.pendingIssues)/\([.pages[] | select(.pageNo == 2) | .reviewed] | first)"' "$WORK/ok.json")" "2/多条/有/0/true"
+unres() { code -X POST "$BASE/admin/import/jobs/$JOB/issues/resolve" -H "Authorization: Bearer $ADMIN" -d "$1"; }
+# 乱码那条只靠整页点过算处理了（没逐条点）；另一条是逐条点过的。先撤逐条点过的那条：
+# 整页的标记要撤掉，乱码那条得改成逐条记着，不然它跟着变回要看
+check "（前提）乱码那条没逐条点过、另一条逐条点过" \
+  "$(jq -r --arg g "$GID" --arg r "$RID" '"\(index($g) != null)/\(index($r) != null)"' <<<"$IDS")" "false/true"
+check "撤销另一条 → 200；只有它变回要看，乱码那条照样处理了（这一页处理了的 $((GN - 1)) 条）；整页的标记撤了" \
+  "$(unres "{\"ids\":[\"$RID\"],\"resolved\":false}")/$(A "$BASE/admin/import/jobs/$JOB" | jq -r --arg g "$GID" --arg r "$RID" --argjson p "$GP" '"\(.pendingIssues)/\([.issues[] | select(.id == $r) | .resolved] | first)/\([.issues[] | select(.id == $g) | .resolved] | first)/\([.issues[] | select(.pageNo == $p and .resolved)] | length)/\([.pages[] | select(.pageNo == $p) | .reviewed] | first)"')" \
+  "200/1/false/true/$((GN - 1))/false"
+check "同一个撤销再发一遍（断网重发）→ 照样 200、还是只有这一条" \
+  "$(unres "{\"ids\":[\"$RID\"],\"resolved\":false}")/$(A "$BASE/admin/import/jobs/$JOB" | jq -r '.pendingIssues')" "200/1"
+check "再撤销乱码那条（整页标记撤了之后它是逐条记着的）→ 它也变回要看" \
+  "$(unres "{\"ids\":[\"$GID\"],\"resolved\":false}")/$(A "$BASE/admin/import/jobs/$JOB" | jq -r --arg g "$GID" '"\(.pendingIssues)/\([.issues[] | select(.id == $g) | .resolved] | first)"')" "200/2/false"
+check "参数不对 → 400：resolved 不是真假、ids 空" \
+  "$(unres "{\"ids\":[\"$GID\"],\"resolved\":\"no\"}")/$(unres '{"ids":[],"resolved":false}')" "400/400"
+check "再点没问题 → 可疑处清零" \
+  "$(unres "{\"ids\":[\"$GID\",\"$RID\"]}")/$(A "$BASE/admin/import/jobs/$JOB" | jq -r '.pendingIssues')" "200/0"
 check "入库 → 200" "$(code -X POST "$BASE/admin/import/jobs/$JOB/commit" -H "Authorization: Bearer $ADMIN" -d '{}')" "200"
 jq -e '.examId' "$WORK/last.json" >/dev/null 2>&1 || echo "    （入库的回应：$(head -c 400 "$WORK/last.json")）"
 EXAM=$(jq -r '.examId' "$WORK/last.json")
