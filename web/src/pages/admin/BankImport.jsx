@@ -24,6 +24,7 @@ export default function BankImport() {
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
   const [result, setResult] = useState(null);
+  const [keepDup, setKeepDup] = useState(false);   // 题库里已经有的也加进去
   const [aiResult, setAiResult] = useState(null);
   const [busy, setBusy] = useState('');       // '' | 'dry' | 'commit' | 'ai'
   const [error, setError] = useState('');
@@ -75,13 +76,15 @@ export default function BankImport() {
     problems.push(`这门课只收 ${sel.uploadAccepts} 文件，你选的是「${file.name}」`);
   }
 
+  const nothingNew = Boolean(preview) && preview.questions === 0 && !keepDup;
+
   async function run(kind) {
     setError(''); setBusy(kind);
     try {
       if (kind === 'dry') {
         setPreview(await postRaw(`/admin/bank/import?${qs}&dryRun=1`, file));
       } else {
-        const r = await postRaw(`/admin/bank/import?${qs}`, file);
+        const r = await postRaw(`/admin/bank/import?${qs}${keepDup ? '&keepDup=1' : ''}`, file);
         setResult(r);
         // 题库文件里答案、采分点都写好了，不用 AI 生成候选答案
         if (direct) return;
@@ -165,7 +168,7 @@ export default function BankImport() {
           <label htmlFor="imp-file">原始资料</label>
           <input id="imp-file" ref={fileRef} type="file" className="input" accept={[...new Set([sel?.uploadAccepts || '.docx', '.docx', '.xlsx'])].join(',')}
             disabled={Boolean(busy)}
-            onChange={(e) => { setFile(e.target.files?.[0] || null); setPreview(null); }} />
+            onChange={(e) => { setFile(e.target.files?.[0] || null); setPreview(null); setKeepDup(false); }} />
           <p className="tiny faint" style={{ marginTop: 4 }}>
             <strong>解析完原件就丢弃</strong>，只留抽出来的文字。所以请自己留一份底稿——
             解析器将来改进了，要重新解析得请你再传一次。
@@ -188,14 +191,15 @@ export default function BankImport() {
               onClick={() => run('dry')}>
               {busy === 'dry' ? '解析中…' : '试解析（不入库）'}
             </button>
-            <button className="btn" disabled={Boolean(busy) || problems.length || !preview}
-              onClick={() => run('commit')}>
-              {busy === 'commit' ? '入库中…' : busy === 'ai' ? '生成候选答案中…' : '确认入库'}
+            <button className="btn" disabled={Boolean(busy) || problems.length || !preview || nothingNew}
+              onClick={() => run('commit')} data-testid="imp-commit">
+              {busy === 'commit' ? '入库中…' : busy === 'ai' ? '生成候选答案中…' : nothingNew ? '没有要加的题' : '确认入库'}
             </button>
           </div>
         ) : null}
       </div>
 
+      {preview && !result ? <DupReport data={preview} keepDup={keepDup} setKeepDup={setKeepDup} /> : null}
       {preview && !result ? <ParseReport title="试解析结果（还没入库）" data={preview} /> : null}
 
       {result ? (
@@ -215,6 +219,7 @@ export default function BankImport() {
             <strong>答案确认之后才能发布</strong>：有疑点的一题一题看，没有疑点的最后一下全部确认。
           </Alert>
           )}
+          <DupReport data={result} />
           <ParseReport title="入库结果" data={result} />
           {aiResult ? <AiReport data={aiResult} /> : null}
           <p className="small">题面、考点有错，去<Link to={`/admin/bank/${result.groupId}`} data-testid="imp-bank">校对页</Link>改（整章列出来）。</p>
@@ -223,7 +228,7 @@ export default function BankImport() {
               去核答案
             </button>
             <button className="btn ghost" onClick={() => {
-              setResult(null); setAiResult(null); setPreview(null); setFile(null);
+              setResult(null); setAiResult(null); setPreview(null); setFile(null); setKeepDup(false);
               setForm((f) => ({ ...f, groupId: '', label: '', orderKey: '' }));
               if (fileRef.current) fileRef.current.value = '';
             }}>再传一章</button>
@@ -231,6 +236,62 @@ export default function BankImport() {
         </>
       ) : null}
     </>
+  );
+}
+
+/**
+ * 题库里已经有的题（2026-12-22，用户："如果发现题目和答案都一样的话，把这道题排除掉，不再加入题库"）：不加进去的有哪些，
+ * 还有题目一样答案不一样、几乎一样的（照样加，但说出来让人看一眼）。setKeepDup 有值时是试解析，能选"也加进去"。
+ */
+function DupReport({ data, keepDup, setKeepDup }) {
+  const dups = data.duplicates || [];
+  const similar = data.similar || [];
+  if (!dups.length && !similar.length) return null;
+  const n = dups.reduce((k, d) => k + d.ids.length, 0);
+  const place = (d) => (d.where !== 'bank' ? `和这份文件里第 ${d.no} 题一样` : d.passage ? `和《${d.label}》里的一样` : `和《${d.label}》第 ${d.no} 题一样`);
+  return (
+    <div className="card card-pad" style={{ marginBottom: 16 }} data-testid="imp-dup">
+      <h2 style={{ fontSize: 16, marginBottom: 8 }}>和题库里重复的</h2>
+      {n ? (
+        <>
+          <p className="small" style={{ margin: 0 }} data-testid="imp-dup-summary">
+            {n} 道题库里已经有了（{data.answerState === '缺答案' ? '题目、选项都一样，这份资料里没有答案' : '题目、答案都一样'}），
+            {setKeepDup ? (keepDup ? '你选了照样加进去。' : `不再加；${data.questions ? `要加的是剩下的 ${data.questions} 道。` : '没有要加的了。'}`) : '没有再加。'}
+          </p>
+          <details className="dup-list">
+            <summary className="small">看看是哪些</summary>
+            <ul>
+              {dups.map((d) => (
+                <li key={d.ids[0]} data-testid="imp-dup-item">
+                  <div className="small" style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                    {d.passage ? `一篇原文和它的 ${d.ids.length} 道题 · ` : ''}{d.stem}
+                    <div className="tiny muted">
+                      {place(d)}{d.examId ? <>　<Link to={`/admin/bank/${d.examId}?q=${d.questionId}`} target="_blank" rel="noreferrer">看那一道</Link></> : null}
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </details>
+          {setKeepDup ? (
+            <label className="import-pick small">
+              <input type="checkbox" checked={keepDup} onChange={(e) => setKeepDup(e.target.checked)} data-testid="imp-keep-dup" />
+              这些也加进去（题库里会有重复的题）
+            </label>
+          ) : null}
+        </>
+      ) : null}
+      {similar.length ? (
+        <>
+          <p className="small" style={{ margin: n ? '12px 0 0' : 0 }} data-testid="imp-similar-summary">
+            还有 {similar.length} 处和题库里的很像、但不完全一样，{setKeepDup ? '会照样加进去' : '照样加进去了'}，核答案时留意：
+          </p>
+          <ul className="small" style={{ margin: '4px 0 0', paddingLeft: 18, overflowWrap: 'anywhere' }}>
+            {similar.map((f) => <li key={f.id}>{f.message}</li>)}
+          </ul>
+        </>
+      ) : null}
+    </div>
   );
 }
 

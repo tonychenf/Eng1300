@@ -164,7 +164,7 @@ echo
 echo "== prod-e2e.sh 第二遍：上次残留了测试章节，探针的英语授权也被撤了 =="
 # 两种都是真会遇到的：跑到一半被取消，测试章节留在线上；清理学员时顺手撤了探针的授权
 curl -s -o /dev/null -X POST \
-  "$BASE/admin/bank/import?subjectCode=biochem&groupId=e2e-probe&label=leftover&orderKey=9999" \
+  "$BASE/admin/bank/import?subjectCode=biochem&groupId=e2e-probe&label=leftover&orderKey=9999&keepDup=1" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$SAMPLE"
 check "（前提）残留的测试章节在库里" "$(probe_left)" "1"
 EN_ID=$(one "SELECT subject_id FROM subjects WHERE code = 'english';")

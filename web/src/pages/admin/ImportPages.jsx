@@ -463,6 +463,13 @@ function Review(props) {
   const [mode, setMode] = useState('queue');
   // 删题只是打标记（用户 2026-12-20：入库时统一删，之前随时能撤销）
   const marked = new Set(draft.deleted || []);
+  // 题库里（或者这份资料前面）已经有的题：入库时不加，也不用核对；想加的在名单里点「还是要加」
+  const dups = data.duplicates || [];
+  const dupOf = new Map(dups.flatMap((d) => d.ids.map((id) => [id, d])));
+  const excluded = new Set(dups.filter((d) => !d.kept).flatMap((d) => d.ids));
+  const keepQ = (ids, keep) => act(keep ? '留下这道题' : '不加这道题', () => postIdempotent(`/admin/import/jobs/${jobId}/questions/keep`, { ids, keep }));
+  // 和题库里几乎一样（差一两个字，多半是拍照认错的）、答案没有不一样的：可以一起不要，不用一道道点
+  const nearIds = [...new Set(issues.filter((i) => i.rule === 'dup' && i.kind === 'near' && i.sameAnswer && !i.resolved && !marked.has(i.qid)).map((i) => i.qid))];
   const resolve = (ids, resolved = true) => act(resolved ? '处理可疑处' : '撤销',
     () => postIdempotent(`/admin/import/jobs/${jobId}/issues/resolve`, resolved ? { ids } : { ids, resolved: false }));
   const markQ = (ids, deleted) => act(deleted ? '标记删除' : '撤销删除',
@@ -491,7 +498,8 @@ function Review(props) {
     const r = await act('入库', () => post(`/admin/import/jobs/${jobId}/commit`));
     if (!r) return;
     onCommitted(r);
-    const done = `已入库 ${r.questions} 道题${r.deleted ? `（删掉了标记的 ${r.deleted} 道）` : ''}`;
+    const notes = [r.deleted ? `删掉了标记的 ${r.deleted} 道` : '', r.duplicates ? `${r.duplicates} 道已经有了、没有重复加` : ''].filter(Boolean);
+    const done = `已入库 ${r.questions} 道题${notes.length ? `（${notes.join('；')}）` : ''}`;
     setMsg(`${done}，正在生成答案和解析…`);
     // 一批 20 道，一批一批出到完（一百多道一次出不完，见 lib/ai-answers.js）；每出完一批报一次进度
     try {
@@ -512,7 +520,7 @@ function Review(props) {
     const copy = structuredClone(draft.sections);
     settleChoiceTypes(copy, data.types);
     const now = new Map(draft.sections.flatMap((s) => s.questions.map((q) => [q.id, q.questionType])));
-    return copy.flatMap((s) => s.questions).filter((q) => !marked.has(q.id) && now.get(q.id) !== q.questionType).length;
+    return copy.flatMap((s) => s.questions).filter((q) => !marked.has(q.id) && !excluded.has(q.id) && now.get(q.id) !== q.questionType).length;
   }, [data]);
   async function settleChoices() {
     const r = await act('改题型', () => postIdempotent(`/admin/import/jobs/${jobId}/settle-choices`));
@@ -520,6 +528,13 @@ function Review(props) {
   }
   const headFixes = (
     <>
+      <Duplicates dups={dups} sections={draft.sections} busy={busy} keepQ={keepQ} />
+      {nearIds.length > 1 ? (
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="near-row">
+          <span className="small">{nearIds.length} 道和题库里的几乎一样，只差一两个字（多半是拍照认错的）</span>
+          <button className="btn" data-testid="near-drop" disabled={Boolean(busy)} onClick={() => markQ(nearIds, true)}>这 {nearIds.length} 道都不要</button>
+        </div>
+      ) : null}
       {optionIssues ? (
         <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
           <span className="small">{optionIssues} 道选择题的选项不齐</span>
@@ -534,7 +549,7 @@ function Review(props) {
       ) : null}
     </>
   );
-  const shared = { marked, resolve, markQ, headFixes, retakePage, commit };
+  const shared = { marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit };
   const toPages = (pageNo) => {
     if (pageNo != null) {
       setOnlyIssues(false);
@@ -547,6 +562,45 @@ function Review(props) {
     : <PageReview {...props} {...shared} toQueue={() => setMode('queue')} />;
 }
 
+// 题库里已经有的题（2026-12-22，用户："如果发现题目和答案都一样的话，把这道题排除掉，不再加入题库"）：
+// 说有几道、和哪一道一样；名单收着，点开能看、能说"还是要加"
+function dupPlace(d) {
+  if (d.where !== 'bank') return `和这份资料里${d.no != null ? `第 ${d.no} 题` : '另一道'}一样`;
+  return d.passage ? `和《${d.label}》里的一样` : `和《${d.label}》第 ${d.no} 题一样`;
+}
+function Duplicates({ dups, sections, busy, keepQ }) {
+  if (!dups.length) return null;
+  const noOf = new Map(sections.flatMap((s) => s.questions.map((q) => [q.id, q.no])));
+  const count = (list) => list.reduce((n, d) => n + d.ids.length, 0);
+  const out = count(dups.filter((d) => !d.kept));
+  const kept = count(dups.filter((d) => d.kept));
+  return (
+    <div data-testid="dup-row" style={{ marginTop: 8 }}>
+      <span className="small" data-testid="dup-summary">
+        {out ? `${out} 道已经有了（题目、答案都一样），入库时不再加，也不用核对` : '重复的题都说了还是要加'}
+        {out && kept ? `；另外 ${kept} 道说了还是要加` : ''}
+      </span>
+      <details className="dup-list" data-testid="dup-list">
+        <summary className="small">看看是哪些</summary>
+        <ul>
+          {dups.map((d) => (
+            <li key={d.ids[0]} data-testid="dup-item" data-kept={d.kept ? 1 : undefined}>
+              <div className="small" style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                {d.passage ? `一篇原文和它的 ${d.ids.length} 道题` : `第 ${noOf.get(d.ids[0]) ?? '?'} 题`} · {d.stem}
+                <div className="tiny muted">
+                  {dupPlace(d)}{d.noAnswer ? '（这份资料没写答案，按题目认的）' : ''}
+                  {d.examId ? <>　<Link to={`/admin/bank/${d.examId}?q=${d.questionId}`} target="_blank" rel="noreferrer">看那一道</Link></> : null}
+                </div>
+              </div>
+              <button className="btn ghost" disabled={Boolean(busy)} data-testid="dup-keep" onClick={() => keepQ(d.ids, !d.kept)}>{d.kept ? '不加了' : '还是要加'}</button>
+            </li>
+          ))}
+        </ul>
+      </details>
+    </div>
+  );
+}
+
 const placeName = (p) => (p ? `第 ${p.pageNo} ${p.source ? '段' : '张'}` : '');
 function itemName(it) {
   if (it.kind === 'q') return `第 ${it.q.no ?? '?'} 题`;
@@ -554,7 +608,7 @@ function itemName(it) {
   return '整份资料的这一处';
 }
 
-function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ, headFixes, retakePage, commit, toPages }) {
+function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, resolve, markQ, headFixes, retakePage, commit, toPages }) {
   const { draft, types, pages } = data;
   const queue = useMemo(() => buildQueue(data), [data]);
   const byKey = useMemo(() => new Map(queue.map((it) => [it.key, it])), [queue]);
@@ -711,7 +765,7 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
   }, []);
 
   const { left, done, total } = progressOf(queue);
-  const liveCount = draft.sections.reduce((n, s) => n + s.questions.filter((q) => !marked.has(q.id)).length, 0);
+  const liveCount = draft.sections.reduce((n, s) => n + s.questions.filter((q) => !marked.has(q.id) && !excluded.has(q.id)).length, 0);
   const curPage = cur?.kind === 'q' ? pages.find((p) => p.pageNo === cur.q.pageNo) : cur?.page;
   const lines = cur?.kind === 'q' ? lineMap?.get(cur.q.id) : null;
   const srcPage = lines ? pages.find((p) => p.pageNo === lines.pageNo) : curPage;
@@ -745,15 +799,24 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
 
       {!cur ? (
         <div className="card card-pad stack" data-testid="queue-end" ref={top}>
-          <strong>题面都看完了</strong>
-          <p className="small" style={{ margin: 0 }}>
-            共 {liveCount} 道题{marked.size ? `（标记删除的 ${marked.size} 道入库时删掉）` : ''}。
-            下一步：入库，AI 给每道题出答案和解析（资料上有答案的按资料），出完自动进第 2 步「核答案」。
-          </p>
+          <strong>{liveCount ? '题面都看完了' : '没有要加的题'}</strong>
+          {liveCount ? (
+            <p className="small" style={{ margin: 0 }}>
+              共 {liveCount} 道题{marked.size ? `（标记删除的 ${marked.size} 道入库时删掉）` : ''}{excluded.size ? `；${excluded.size} 道已经有了，不再加` : ''}。
+              下一步：入库，AI 给每道题出答案和解析（资料上有答案的按资料），出完自动进第 2 步「核答案」。
+            </p>
+          ) : (
+            <p className="small" style={{ margin: 0 }} data-testid="queue-nothing">
+              {excluded.size ? `这份资料里的题，题库里都已经有了（${excluded.size} 道${marked.size ? `，另外标记删除了 ${marked.size} 道` : ''}）。` : `题都标记删除了（${marked.size} 道）。`}
+              不用入库了，点上面的「放弃这次导入」就行；要加的话，点「看看是哪些」、在那道题旁边点「还是要加」。
+            </p>
+          )}
           {data.pendingIssues ? <p className="small" style={{ color: 'var(--danger)', margin: 0 }}>还有 {data.pendingIssues} 处可疑没处理，处理完才能入库（点「按页看」找）。</p> : null}
-          <div className="answer-actions">
-            <button className="btn big" data-testid="queue-commit" disabled={Boolean(busy) || data.pendingIssues > 0} onClick={commit}>入库并出答案</button>
-          </div>
+          {liveCount ? (
+            <div className="answer-actions">
+              <button className="btn big" data-testid="queue-commit" disabled={Boolean(busy) || data.pendingIssues > 0} onClick={commit}>入库并出答案</button>
+            </div>
+          ) : null}
           <div className="row" style={{ gap: 8 }}>
             <button className="btn ghost sm" disabled={!backKey || Boolean(busy)} onClick={back} data-testid="queue-back">上一题</button>
           </div>
@@ -769,7 +832,7 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
             </strong>
             {cur.markedGone ? <span className="badge gray">已标记删除</span> : !cur.pending ? <span className="badge ok" data-testid="queue-done-badge">已看过</span> : null}
           </div>
-          {open.map((i) => <div key={i.id} className={`import-issue ${i.level}`} data-testid="queue-reason"><span className="small" style={{ overflowWrap: 'anywhere' }}>⚠ {i.message}</span></div>)}
+          {open.map((i) => <div key={i.id} className={`import-issue ${i.level}`} data-testid="queue-reason"><span className="small" style={{ overflowWrap: 'anywhere' }}>⚠ {i.message}{i.bank ? <>　<Link to={`/admin/bank/${i.bank.examId}?q=${i.bank.questionId}`} target="_blank" rel="noreferrer" data-testid="queue-bank-link">看题库里那道</Link></> : null}</span></div>)}
           {seen.length ? <div className="tiny muted" data-testid="queue-seen">看过的：{seen.map((i) => i.message).join('；')}</div> : null}
           {note ? <p className="small" style={{ margin: 0, color: 'var(--warn-dark, #8a5a00)' }} data-testid="queue-note">{note}</p> : null}
 
@@ -865,12 +928,13 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
   );
 }
 
-function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, marked, resolve, markQ, headFixes, retakePage, commit, toQueue }) {
+function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit, toQueue }) {
   const { issues, pendingIssues, draft, types } = data;
   // 勾选几道一起标记删除
   const [picked, setPicked] = useState(() => new Set());
   const allIds = new Set(draft.sections.flatMap((s) => s.questions.map((q) => q.id)));
-  const pickedNow = [...picked].filter((id) => allIds.has(id) && !marked.has(id));
+  const live = (q) => !marked.has(q.id) && !excluded.has(q.id);
+  const pickedNow = [...picked].filter((id) => allIds.has(id) && live({ id }));
   const togglePick = (id, on) => setPicked((old) => { const n = new Set(old); if (on) n.add(id); else n.delete(id); return n; });
   async function mark(ids, deleted) {
     const r = await markQ(ids, deleted);
@@ -898,6 +962,7 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
     if (next) { setLastDone(null); setGoNo(next.pageNo); } else setLastDone(cur.pageNo);
   }
   const firstIssuePage = shown.findIndex((p) => issues.some((i) => !i.resolved && i.pageNo === p.pageNo));
+  const liveCount = draft.sections.reduce((n, sec) => n + sec.questions.filter(live).length, 0);
   const jobIssues = issues.filter((i) => i.pageNo == null || i.scope === 'job');
   const qsOn = (p) => draft.sections.flatMap((s, si) => s.questions.map((q) => ({ ...q, si, section: s }))).filter((q) => q.pageNo === p.pageNo);
 
@@ -938,7 +1003,7 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
               {firstIssuePage >= 0 ? <button className="btn ghost sm" onClick={() => goPage(firstIssuePage)} data-testid="review-goto-issue">去第一处可疑</button> : null}
             </div>
           ) : (
-            <span className="small">都看完了，可以入库{marked.size ? `（入库时删掉标记的 ${marked.size} 道）` : ''}。</span>
+            <span className="small">{liveCount ? `都看完了，可以入库${marked.size ? `（入库时删掉标记的 ${marked.size} 道）` : ''}。` : '都看完了，没有要加的题，点上面的「放弃这次导入」就行。'}</span>
           )}
         </div>
       ) : null}
@@ -955,12 +1020,12 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
             <IssueLine key={i.id} issue={i} busy={busy} onOk={() => resolve([i.id])} />
           ))}
           {issues.filter((i) => i.pageNo === cur.pageNo && !i.resolved).length === 0 ? <p className="small" style={{ color: 'var(--ok)', margin: 0 }} data-testid="review-clean">本页没有可疑处</p> : null}
-          {qsOn(cur).some((q) => !marked.has(q.id)) ? (
+          {qsOn(cur).some(live) ? (
             <div className="import-batch" data-testid="review-batch">
               <label className="import-pick small">
                 <input type="checkbox" data-testid="review-pick-page"
-                  checked={qsOn(cur).filter((q) => !marked.has(q.id)).every((q) => picked.has(q.id))}
-                  onChange={(e) => { for (const q of qsOn(cur)) if (!marked.has(q.id)) togglePick(q.id, e.target.checked); }} />
+                  checked={qsOn(cur).filter(live).every((q) => picked.has(q.id))}
+                  onChange={(e) => { for (const q of qsOn(cur)) if (live(q)) togglePick(q.id, e.target.checked); }} />
                 全选这一页
               </label>
               <span className="small" data-testid="review-picked">{pickedNow.length ? `已勾选 ${pickedNow.length} 道` : '勾选要删的题，一起标记删除'}</span>
@@ -976,6 +1041,7 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
             <QuestionEditor key={`${q.id}-${q.stem}-${(q.options || []).join('|')}-${q.no}-${q.questionType}-${q.answer}-${q.explanation}`} q={q} types={types} jobId={jobId}
               issues={issues.filter((i) => i.qid === q.id && !i.resolved)} edited={(draft.edited || {})[q.id]}
               busy={busy} act={act} resolve={resolve}
+              dup={excluded.has(q.id) ? dupOf.get(q.id) : null} onKeep={() => keepQ(dupOf.get(q.id).ids, true)}
               marked={marked.has(q.id)} picked={picked.has(q.id)} onPick={(on) => togglePick(q.id, on)} onMark={(on) => mark([q.id], on)} />
           ))}
           {!qsOn(cur).length && cur.status !== '失败' ? <p className="small muted">这一页没有拆出题（说明、页眉之类）。</p> : null}
@@ -999,8 +1065,8 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
       ) : null}
 
       <div className="sticky-actions">
-        <button className="btn" data-testid="review-commit" disabled={Boolean(busy) || pendingIssues > 0} onClick={commit}>
-          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : marked.size ? `入库并出答案（删掉标记的 ${marked.size} 道）` : '入库并出答案'}
+        <button className="btn" data-testid="review-commit" disabled={Boolean(busy) || pendingIssues > 0 || !liveCount} onClick={commit}>
+          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : !liveCount ? '没有要加的题' : marked.size ? `入库并出答案（删掉标记的 ${marked.size} 道）` : '入库并出答案'}
         </button>
       </div>
     </div>
@@ -1028,7 +1094,7 @@ function handwritingLine(q) {
 }
 
 // queueMode：逐题核对里点「改题目」打开的（可疑处、勾选、删掉在外面那张卡片上；保存叫「改好了，下一题」，存上之后 onSaved）
-function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve, marked, picked, onPick, onMark, queueMode, onSaved }) {
+function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve, marked, dup, onKeep, picked, onPick, onMark, queueMode, onSaved }) {
   const [no, setNo] = useState(q.no ?? '');
   const [type, setType] = useState(q.questionType);
   const [stem, setStem] = useState(q.stem || '');
@@ -1053,6 +1119,17 @@ function QuestionEditor({ q, types, jobId, issues, edited, busy, act, resolve, m
           <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => onMark(false)} data-testid="review-undelete">撤销</button>
         </div>
         <span className="tiny">已标记删除，入库时删掉</span>
+      </div>
+    );
+  }
+  if (dup) {
+    return (
+      <div className="import-q marked" data-testid="review-question" data-dup="1">
+        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <span className="import-q-stem small">第 {q.no ?? '?'} 题 · {q.stem || '（题干是空的）'}</span>
+          <button className="btn ghost sm" disabled={Boolean(busy)} onClick={onKeep} data-testid="review-dup-keep">还是要加{dup.ids.length > 1 ? `（整篇 ${dup.ids.length} 道）` : ''}</button>
+        </div>
+        <span className="tiny">已经有了，{dupPlace(dup)}，入库时不再加</span>
       </div>
     );
   }

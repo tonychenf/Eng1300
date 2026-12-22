@@ -9,8 +9,11 @@
 //   - 课程按上传的学科定，不认文件里的 courseCode；
 //   - 考点按"学科 + 名字"找，找不到在这个学科下新建（编号 kp-up- 开头），不读 knowledge-points.json；
 //   - 题干带图的不收：图要跟着文件一起进仓库（data/subjects/*/assets），后台传不了图。
+//   - 题库里已经有的题（题目、答案都一样）不再加（skipDuplicates，查重在 lib/bank-dup.js）。AI 拆题导入不传它：
+//     那条路在核对页就排除好了，题的编号要和草稿对得上；
 //   - origin = 'UPLOAD'：和 Word 上传一样，没发布、没人做过时可以整组删除重来。
 import { ITEM_KINDS } from '../lib/question-items.js';
+import { dropDuplicates } from '../lib/bank-dup.js';
 import { flaggedOrders, normalizeNote, contentGroupOf, answerStateOf } from './group-file.js';
 
 function bad(code, message) {
@@ -39,7 +42,12 @@ export function wrongFileKind(bytes) {
   return MAGIC.find((m) => m.test(b))?.kind || null;
 }
 
-export async function planGroupImport(db, { subject, courseCode, bytes, groupId, label, orderKey, filename, uploadedBy }) {
+/** 解析记录里只点名了没加进来的题的，跟着去掉（留着的话整组发布时要人处理一条指着不存在的题的记录）。 */
+export function withoutDropped(notes, orders) {
+  return notes.filter((n) => !(Array.isArray(n?.questionOrders) && n.questionOrders.length && n.questionOrders.every((o) => orders.has(o))));
+}
+
+export async function planGroupImport(db, { subject, courseCode, bytes, groupId, label, orderKey, filename, uploadedBy, skipDuplicates = false }) {
   const kind = wrongFileKind(bytes);
   if (kind) {
     throw bad('wrong_file_type',
@@ -84,6 +92,17 @@ export async function planGroupImport(db, { subject, courseCode, bytes, groupId,
     }
   }
 
+  // 题库里已经有的不再加。文件整份都有了的，语句是空的、questions 是 0，由调用方说"没有要加的"
+  let duplicates = [];
+  let similar = [];
+  let sections = d.sections;
+  let notesIn = d.parsingNotes || [];
+  if (skipDuplicates) {
+    const r = await dropDuplicates(db, subject.subject_id, d.sections);
+    ({ duplicates, similar, sections } = r);
+    notesIn = withoutDropped(notesIn, r.droppedOrders);
+  }
+
   const st = [];
   const useLabel = label || fileGroup.label;
   st.push(db.prepare(
@@ -108,7 +127,7 @@ export async function planGroupImport(db, { subject, courseCode, bytes, groupId,
   let unconfirmed = 0;
   let qn = 0;
   const perSection = [];
-  for (const [si, s] of d.sections.entries()) {
+  for (const [si, s] of sections.entries()) {
     const sectionId = `${groupId}-s${si + 1}`;
     st.push(db.prepare(
       `INSERT INTO sections (section_id, exam_id, type, ord, passage_title, passage_text, writing_prompt,
@@ -157,7 +176,7 @@ export async function planGroupImport(db, { subject, courseCode, bytes, groupId,
       }
     }
   }
-  const notes = (d.parsingNotes || []).map(normalizeNote);
+  const notes = notesIn.map(normalizeNote);
   for (const nt of notes) {
     st.push(db.prepare(
       `INSERT INTO exam_parsing_notes (exam_id, note, note_kind, corrected_from, corrected_to, corrected_by, corrected_at)
@@ -170,11 +189,12 @@ export async function planGroupImport(db, { subject, courseCode, bytes, groupId,
   ).bind(groupId, filename, bytes.byteLength, uploadedBy));
 
   return {
-    statements: st,
+    statements: qn ? st : [],
     summary: {
       groupId, label: useLabel, orderKey, courseCode,
       questions: qn, confirmed, unconfirmed, flagged: flagged.size, perSection,
       newKnowledgePoints: newKps, parsingNotes: notes.length,
+      duplicates, similar,
     },
   };
 }

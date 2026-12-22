@@ -402,7 +402,18 @@ rows_of() {
 }
 # 参照章节：删 biochem-ch01 时它必须原封不动。删除语句按"这一章的题"子查询删，
 # 条件写错时"要删的那一章删干净了"照样成立，只有旁边这一章会少东西。
-UP2=$(up 'subjectCode=biochem&groupId=biochem-keep&label=%E5%8F%82%E7%85%A7&orderKey=2&filename=keep.docx')
+K='subjectCode=biochem&groupId=biochem-keep&label=%E5%8F%82%E7%85%A7&orderKey=2&filename=keep.docx'
+# 同一份 Word 换个编号再传（2026-12-22 起题库里已经有的不再加）：试解析说清楚、正式传不进去，一行都不写。
+# Word 里没有答案，按题干、选项认；题库里那 34 道有的已经改过答案、有的停用了——停用的不算有
+RETIRED=$(one "SELECT COUNT(*) FROM questions WHERE exam_id='biochem-ch01' AND retired_at IS NOT NULL;")
+DRY2=$(up "$K&dryRun=1")
+check "同一份再传，试解析：34 道里除了停用的 $RETIRED 道都认出来了，要加的只剩停用的" \
+  "$(echo "$DRY2" | jq -r '"\([.duplicates[].ids | length] | add)/\(.questions)"')" "$((34 - RETIRED))/$RETIRED"
+if [ "$RETIRED" = "0" ]; then
+  check "  正式传 → all_duplicates" "$(up "$K" | jq -r '.error')" "all_duplicates"
+fi
+check "  没有建出空的内容组" "$(one "SELECT COUNT(*) FROM exams WHERE exam_id='biochem-keep';")" "0"
+UP2=$(up "$K&keepDup=1")
 check "（前提）参照章节传进来了" "$(echo "$UP2" | jq -r '.ok')" "true"
 # 上传不会产生图片（管线只抽文字）；考点关联上面 AI 那段挂了 biochem-ch01 的，参照章节没跑 AI、一条没有。
 # 两章各挂一行手动的，否则删这两张表的语句在参照章节上删的是空集，写错了也看不出来。
@@ -511,7 +522,8 @@ check "校对页取不到了" "$(curl -s -o /dev/null -w '%{http_code}' \
   "$BASE/admin/bank/exams/biochem-ch01" -H "Authorization: Bearer $ADMIN")" "404"
 check "原文留存也取不到了" "$(curl -s "$BASE/admin/bank/import/biochem-ch01/source" \
   -H "Authorization: Bearer $ADMIN" | jq -r '.error')" "not_found"
-check "删了之后同一个 id 能重传（409 提示说的那条路走得通）" "$(up "$Q" | jq -r '.ok')" "true"
+# 参照章节是同一份 Word，不带 keepDup 会全当重复的；这里测的是 id 腾出来了
+check "删了之后同一个 id 能重传（409 提示说的那条路走得通）" "$(up "$Q&keepDup=1" | jq -r '.ok')" "true"
 
 echo
 echo "== 服务还活着 =="

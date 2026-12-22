@@ -8,6 +8,7 @@
 //   GET    /jobs、/jobs/:id              列表、进度 + 草稿 + 可疑处
 //   PATCH  /jobs/:id/questions/:qid      核对时改题（记下改了哪些字段）
 //   POST   /jobs/:id/questions/marks     标记删除 / 撤销（{ ids, deleted }，可以一次好几道）：入库时才真的删掉标记的题
+//   POST   /jobs/:id/questions/keep      题库里已经有的（自动排除了的）还是要加 / 又不加了（{ ids, keep }）
 //   POST   /jobs/:id/issues/resolve      可疑处点"没问题"
 //   POST   /jobs/:id/fill-options        选项不齐的选择题从原文找回选项（拆题时模型丢了的）
 //   POST   /jobs/:id/pages/:no/ok        这页没问题（这一页的可疑处都算处理了）
@@ -25,6 +26,7 @@ import { checkDraft } from '../lib/import-checks.js';
 import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel } from '../lib/import-queue.js';
 import { fillOptionsFromSource } from '../lib/import-options.js';
 import { settleChoiceTypes } from '../lib/import-choice.js';
+import { findDuplicates } from '../lib/bank-dup.js';
 
 export const importJobsRouter = new Hono();
 
@@ -81,17 +83,32 @@ const markedOf = (draft) => {
   const have = new Set(draft.sections.flatMap((s) => s.questions.map((q) => q.id)));
   return new Set((draft.deleted || []).filter((id) => have.has(id)));
 };
-/** 去掉标记删除的题之后的草稿（查可疑处、入库都按它）。大题留着位置（可疑处的编号按大题的位置算），删空了的不再按书上的题数比。 */
-function effectiveDraft(draft) {
-  const marked = markedOf(draft);
-  if (!marked.size) return draft;
+/** 去掉这几道题之后的草稿。大题留着位置（可疑处的编号按大题的位置算），删空了的不再按书上的题数比。 */
+function withoutQuestions(draft, drop) {
+  if (!drop.size) return draft;
   return {
     ...draft,
     sections: draft.sections.map((s) => {
-      const questions = s.questions.filter((q) => !marked.has(q.id));
+      const questions = s.questions.filter((q) => !drop.has(q.id));
       return { ...s, questions, printedCount: questions.length ? s.printedCount : null };
     }),
   };
+}
+/** 查重、入库按它：去掉标记删除的。excluded：题库里已经有的（查重排除的），入库时一起去掉。 */
+const effectiveDraft = (draft, excluded = new Set()) => withoutQuestions(draft, new Set([...markedOf(draft), ...excluded]));
+
+const NO_DUPS = { duplicates: [], excluded: new Set(), flags: [] };
+/**
+ * 题库里、这份资料前面已经有的题（2026-12-22，用户："如果发现题目和答案都一样的话，把这道题排除掉，不再加入题库"）。
+ * 每次打开、入库时现查，不存结果：题改了、题库里那道停用了、别的资料先入库了，都会变。标记删除的题先去掉再比。
+ * 只在待核对时查——入库之后，这份资料自己的题就在题库里了。
+ */
+async function dupsOf(db, job) {
+  if (job.status !== '待核对' || !job.draft) return NO_DUPS;
+  return findDuplicates(db, job.subject_id, effectiveDraft(job.draft).sections.map((s) => ({
+    title: s.title || s.type, passage: s.passage,
+    questions: s.questions.map((q) => ({ id: q.id, no: q.no, type: q.questionType, stem: q.stem, options: q.options, answer: q.answer, pageNo: q.pageNo })),
+  })), { keep: job.draft.keepDup || [] });
 }
 
 function findQuestion(draft, qid) {
@@ -102,16 +119,19 @@ function findQuestion(draft, qid) {
   return null;
 }
 
-/** 可疑处（体检 + 拆题时模型自己说拿不准的），带上处理了没有。 */
-export function issuesOf(rawJob, pages, types) {
+/** 可疑处（体检 + 拆题时模型自己说拿不准的 + 查重时要人看的），带上处理了没有。dups 是 dupsOf 的结果。 */
+export function issuesOf(rawJob, pages, types, dups = NO_DUPS) {
   if (!rawJob.draft) return [];
-  const job = { ...rawJob, draft: effectiveDraft(rawJob.draft) };
+  // 标记删除的题不查。因为和题库里的一样才删的除外：它们是书上真有的题，题号要照样往下数（见下面 out）
+  const marked = markedOf(rawJob.draft);
+  const sameDeleted = new Set((rawJob.draft.deletedSame || []).filter((id) => marked.has(id)));
+  const job = { ...rawJob, draft: withoutQuestions(rawJob.draft, new Set([...marked].filter((id) => !sameDeleted.has(id)))) };
   const typeMap = Object.fromEntries(types.map((t) => [t.code, t]));
   const pageInfo = pages.map((p) => {
     const iss = p.issues_json ? JSON.parse(p.issues_json) : {};
     return { pageNo: p.page_no, printedPage: p.printed_page, text: p.text, status: p.status, error: p.error, altDiffs: iss.altDiffs || [], source: sourceOf(p) };
   });
-  const list = checkDraft(job.draft, pageInfo, typeMap);
+  let list = checkDraft(job.draft, pageInfo, typeMap);
   for (const [si, s] of job.draft.sections.entries()) {
     for (const q of s.questions) {
       if (q.doubt) list.push({ id: `doubt:${q.id}`, rule: 'doubt', scope: 'question', level: 'yellow', qid: q.id, sectionIdx: si, pageNo: q.pageNo, message: `第 ${q.no ?? '?'} 题：${q.doubt}` });
@@ -121,6 +141,26 @@ export function issuesOf(rawJob, pages, types) {
   for (const [k, u] of (job.draft.answerKeyUnmatched || []).entries()) {
     list.push({ id: `akey:${k}`, rule: 'answerKey', scope: 'job', level: 'yellow',
       message: `资料的答案表里${u.section ? `「${u.section}」` : ''}第 ${u.no} 题答案是「${u.answer}」，${u.reason}。需要的话在那道题上手动填答案` });
+  }
+  // 查重排除了的题不入库，它的可疑处不用人看。体检照旧连它们一起查完再去掉：先去掉再查，
+  // 每排除一道，下一道就报"题号从 3 跳到了 5"，一份传过的卷子会冒出一堆假的
+  const out = new Set([...dups.excluded, ...sameDeleted]);
+  if (out.size) {
+    const allOut = (qs) => qs.length > 0 && qs.every((q) => out.has(q.id));
+    const all = job.draft.sections.flatMap((s) => s.questions);
+    list = list.filter((i) => {
+      if (i.qid) return !out.has(i.qid);
+      if (i.scope === 'section') return !allOut(job.draft.sections[i.sectionIdx].questions);
+      // 这一页的题都排除了，字认得清不清楚不要紧了；识别失败、字数太少的照样说（可能漏了题）
+      if (i.scope === 'page' && ['garbled', 'double', 'page'].includes(i.rule)) return !allOut(all.filter((q) => q.pageNo === i.pageNo));
+      return true;
+    });
+  }
+  for (const f of dups.flags) {
+    list.push({ id: f.id, rule: 'dup', kind: f.kind, scope: f.qid ? 'question' : 'section', level: 'yellow', message: `${f.message}。${f.advice}`,
+      ...(f.qid ? { qid: f.qid } : { sectionIdx: f.sectionIdx }),
+      pageNo: f.pageNo, sameAnswer: f.sameAnswer,
+      ...(f.questionId ? { bank: { examId: f.examId, questionId: f.questionId } } : {}) });
   }
   const resolved = new Set(job.draft.resolved || []);
   const okPages = new Set(pages.filter((p) => p.reviewed).map((p) => p.page_no));
@@ -266,7 +306,8 @@ importJobsRouter.get('/jobs/:id', async (c) => {
        FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
   ).bind(job.job_id).all();
   const types = await subjectTypes(db, job.subject_id);
-  const issues = issuesOf(job, pages, types);
+  const dups = await dupsOf(db, job);
+  const issues = issuesOf(job, pages, types, dups);
   const count = (st) => pages.filter((p) => p.status === st).length;
   // 分批拆题的进度：拆题中、失败时页面上列出每一批（拆好了没有、没拆成的原因）
   const { results: chunks } = await db.prepare(
@@ -300,6 +341,8 @@ importJobsRouter.get('/jobs/:id', async (c) => {
       source: sourceOf(p),
     })),
     draft: job.draft ? { sections: job.draft.sections, edited: job.draft.edited || {}, deleted: [...markedOf(job.draft)] } : null,
+    // 题库里已经有的、这份资料里重复的：kept 是人说了还是要加的，其余的入库时不加
+    duplicates: dups.duplicates,
     types,
     issues,
     pendingIssues: issues.filter((i) => !i.resolved).length,
@@ -360,11 +403,36 @@ importJobsRouter.post('/jobs/:id/questions/marks', async (c) => {
   const missing = ids.filter((id) => !findQuestion(job.draft, id));
   if (missing.length) return bad(c, 404, 'question_not_found', `草稿里没有这几道题：${missing.slice(0, 5).join('、')}`, { missing });
   const marked = markedOf(job.draft);
+  if (body.deleted) {
+    // 查重说和题库里那道差一两个字、答案不一样，人看了说不要的：记下来，题号还按它数。不记的话删一道，
+    // 下一道就报"题号从 3 跳到了 5"，等于刚说完不要又问一遍
+    const same = new Set((await dupsOf(db, job)).flags.map((f) => f.qid).filter(Boolean));
+    job.draft.deletedSame = [...new Set([...(job.draft.deletedSame || []), ...ids.filter((id) => same.has(id))])];
+  }
   for (const id of ids) { if (body.deleted) marked.add(id); else marked.delete(id); }
   job.draft.deleted = [...marked];
   const r = await saveDraft(db, job.job_id, job.draft, '待核对');
   if (!r.meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
   return c.json({ ok: true, deleted: job.draft.deleted });
+});
+
+// 查重排除了的题「还是要加」/ 又不加了：{ ids, keep }。记在草稿的 keepDup 里；跑几遍结果一样
+importJobsRouter.post('/jobs/:id/questions/keep', async (c) => {
+  const db = c.env.DB;
+  const job = await loadJob(db, c.req.param('id'));
+  if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
+  if (job.status !== '待核对' || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}，现在不能改题`);
+  const body = await c.req.json().catch(() => ({}));
+  const ok = Array.isArray(body.ids) && body.ids.length > 0 && body.ids.every((id) => typeof id === 'string' && id);
+  if (!ok || typeof body.keep !== 'boolean') return bad(c, 400, 'invalid_request', '要给出题的 ids（字符串），和 keep: true（还是要加）/ false（不加了）');
+  const missing = body.ids.filter((id) => !findQuestion(job.draft, id));
+  if (missing.length) return bad(c, 404, 'question_not_found', `草稿里没有这几道题：${missing.slice(0, 5).join('、')}`, { missing });
+  const kept = new Set(job.draft.keepDup || []);
+  for (const id of body.ids) { if (body.keep) kept.add(id); else kept.delete(id); }
+  job.draft.keepDup = [...kept];
+  const r = await saveDraft(db, job.job_id, job.draft, '待核对');
+  if (!r.meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
+  return c.json({ ok: true, kept: job.draft.keepDup });
 });
 
 // 可疑处处理了没有：逐条点的记在草稿的 resolved 里，整页点「这页没问题」的记在 import_pages.reviewed。
@@ -385,7 +453,7 @@ importJobsRouter.post('/jobs/:id/issues/resolve', async (c) => {
       `SELECT p.page_no, p.printed_page, p.status, p.text, p.issues_json, p.reviewed, p.error, ${PAGE_SOURCE_COLS}
          FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
     ).bind(job.job_id).all();
-    const all = issuesOf(job, pages, await subjectTypes(db, job.subject_id));
+    const all = issuesOf(job, pages, await subjectTypes(db, job.subject_id), await dupsOf(db, job));
     const drop = new Set(ids);
     const okPages = new Set(pages.filter((p) => p.reviewed).map((p) => p.page_no));
     const unpage = new Set(all.filter((i) => drop.has(i.id) && i.pageNo != null && okPages.has(i.pageNo)).map((i) => i.pageNo));
@@ -553,12 +621,15 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
     `SELECT p.*, ${PAGE_SOURCE_COLS} FROM import_pages p ${PAGE_SOURCE_JOIN} WHERE p.job_id = ? ORDER BY p.page_no`
   ).bind(job.job_id).all();
   const types = await subjectTypes(db, job.subject_id);
-  const pending = issuesOf(job, pages, types).filter((i) => !i.resolved);
+  const dups = await dupsOf(db, job);
+  const pending = issuesOf(job, pages, types, dups).filter((i) => !i.resolved);
   if (pending.length) return bad(c, 409, 'issues_pending', `还有 ${pending.length} 处可疑没处理（改了或点"没问题"才算）`, { pending: pending.slice(0, 20) });
-  // 标记删除的题这时候才去掉（之前随时能撤销）
+  // 标记删除的、题库里已经有的，这时候才去掉（之前随时能撤销）
   const dropped = markedOf(job.draft).size;
-  job.draft = effectiveDraft(job.draft);
+  const same = dups.excluded.size;
+  job.draft = effectiveDraft(job.draft, dups.excluded);
   const all = job.draft.sections.flatMap((s) => s.questions);
+  if (!all.length && same) return bad(c, 422, 'all_duplicates', `这份资料里的题，题库里都已经有了（${same} 道${dropped ? `，另外标记删除了 ${dropped} 道` : ''}），没有要加的`);
   if (!all.length) return bad(c, 422, 'no_questions', dropped ? `题都标记删除了（${dropped} 道），入不了库` : '一道题都没有，入不了库');
 
   const subject = await db.prepare('SELECT * FROM subjects WHERE subject_id = ?').bind(job.subject_id).first();
@@ -604,13 +675,13 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
     }
   }
   const st = [...plan.statements, ...extra,
-    auditStmt(db, { actorId: me.id, action: 'import_job.commit', subjectId: job.subject_id, target: job.job_id, after: { examId: groupId, questions: k, deleted: dropped } })];
+    auditStmt(db, { actorId: me.id, action: 'import_job.commit', subjectId: job.subject_id, target: job.job_id, after: { examId: groupId, questions: k, deleted: dropped, duplicates: same } })];
   for (let i = 0; i < st.length; i += BATCH) await db.batch(st.slice(i, i + BATCH));
   // 状态最后改：前面任何一批失败，任务还停在「待核对」，可以再点入库（已写进去的那一章要先在校对页删掉，编号会自动往后挪）
   await db.prepare(`UPDATE import_jobs SET status = '已入库', exam_id = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '待核对'`)
     .bind(groupId, job.job_id).run();
   const withAnswer = all.filter((q) => q.answer).length;
-  return c.json({ ok: true, examId: groupId, questions: k, deleted: dropped, withMaterialAnswer: withAnswer, summary: plan.summary });
+  return c.json({ ok: true, examId: groupId, questions: k, deleted: dropped, duplicates: same, withMaterialAnswer: withAnswer, summary: plan.summary });
 });
 
 importJobsRouter.post('/jobs/:id/abandon', async (c) => {
