@@ -878,6 +878,8 @@ KaTeX 字体写成 data: 塞进样式表）——后一条是 `ui-rich` 盯控�
   `missing_answer_count > 0` 的那一行，都直接进 `/admin/bank/:examId/answers`；整章平铺的旧校对页留着（改题面、考点、勾存疑、撤回、删除）。
   核完一章给下一章的入口（`nextExam`，同一条 SQL `nextPendingStmt`）；页面按 examId 重建，上一章的撤销不带过去。
   停用的题不算没确认（列表、清单、下一章三处都带 `retired_at IS NULL`），不然删掉一道之后列表一直叫人去核。
+  列表的「已确认答案」= `confirmed_count / (confirmed_count + missing_answer_count)`，同一套口径；以前那一栏「已校对」数的是
+  旧校对页手动勾的 `reviewed`，核答案页整章确认、发布了还是 0 / 7。
   这一页处理不了的说出来：没勾掉的存疑记录（`openNotes`，有一条就发布不了，大按钮只确认不发布）、标着存疑的题（`held`）。
   以后再加"去核这一章"的入口，指到核答案页，不要指到校对页。
 - **按采分点判的题，采分点就是答案**（同一天，`admin-answers.js` 的 `q.points`）。以前核答案页只看 `answer` 和各空，名词解释、简答、

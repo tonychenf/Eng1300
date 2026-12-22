@@ -263,8 +263,14 @@ INSERT INTO exams (exam_id, course_code, title, order_key, label, origin, year, 
 INSERT INTO questions (question_id, section_id, exam_id, course_code, section_type, ord, question_type, stem, answer_state, subject_id) SELECT 'next-q' || ord, section_id, 'next-ch', course_code, section_type, ord, question_type, stem, CASE WHEN ord = 1 THEN '已确认' ELSE '待核' END, subject_id FROM questions WHERE exam_id = '$EXAM' AND ord <= 3;"
 check "存疑记录 1 条、存疑的题 1 道、下一章还有 2 道没确认" "$(queue "$EXAM" | jq -r '"\(.openNotes)/\(.held)/\(.nextExam | "\(.examId):\(.label):\(.pending)")"')" "1/1/next-ch:下一章:2"
 missing() { A "$BASE/admin/bank/exams" | jq -r --arg e "$1" '.exams[] | select(.exam_id == $e) | .missing_answer_count'; }
+confirmed() { A "$BASE/admin/bank/exams" | jq -r --arg e "$1" '.exams[] | select(.exam_id == $e) | .confirmed_count'; }
+# 「已确认答案」数的是答案状态，不是旧校对页手动勾的「标记为已校对」（以前整章确认、发布了还显示 0 / 7）
+exec_sql "UPDATE questions SET reviewed = CASE WHEN question_id = 'next-q1' THEN 0 ELSE 1 END WHERE exam_id = 'next-ch';"
+check "章节列表：下一章已确认 1 道（勾了「已校对」但答案没确认的两道不算）" "$(confirmed next-ch)" "1"
 check "章节列表：下一章 2 道没确认；停用一道之后剩 1 道（停用的不用核，不然列表一直叫人去核）" \
   "$(missing next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q2/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(missing next-ch)" "2/200/1"
+check "停用没确认的，已确认的还是 1 道；把确认了的那道也停用，就是 0；恢复又是 1" \
+  "$(confirmed next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q1/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(confirmed next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q1/restore" -H "Authorization: Bearer $ADMIN" -d '{}')/$(confirmed next-ch)" "1/200/0/200/1"
 check "最后一道也停用：不再是「下一章」" "$(code -X POST "$BASE/admin/bank/questions/next-q3/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.nextExam')" "200/null"
 exec_sql "DELETE FROM questions WHERE exam_id = 'next-ch'; DELETE FROM exams WHERE exam_id = 'next-ch';"
 

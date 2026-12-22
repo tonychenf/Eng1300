@@ -622,6 +622,13 @@ try {
       await nextBtn.click({ timeout: 3000 }).catch(() => {});
       await page.waitForURL((u) => u.pathname === nextHref, { timeout: 5000 }).catch(() => {});
       check('手机｜到了下一章：上一章的撤销条没带过来', `${new URL(page.url()).pathname === nextHref}/${await shows(page.locator('[data-testid="answers-head"]'))}/${await pToast.count()}`, 'true/true/0');
+      // 核完回到章节列表：「已确认答案」是满的（以前那一栏叫「已校对」，核完、发布了还是 0，用户 2026-12-22 要改的）
+      await page.goto(`${BASE}/admin/bank?course=pubeng-main`, { waitUntil: 'networkidle' });
+      const paraRow = page.locator('table.table tbody tr').filter({ has: page.locator(`[data-testid="list-bank"][href="/admin/bank/${paraExam}"]`) });
+      await paraRow.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+      check('手机｜核完回到章节列表：这一章已确认 1 / 1，不再给「核答案」',
+        `${(await paraRow.locator('td[data-label="已确认答案"]').innerText({ timeout: 3000 }).catch(() => '没有')).trim()}／${await paraRow.locator('[data-testid="list-answers"]').count()}`, '1 / 1／0');
+      await shot(page, '手机', 'list-after');
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // 模型把选项丢了（2026-12 用户的 Word 资料：62 处「选项不齐，认出 0 个」）。拆题时已经自动从原文找回；
