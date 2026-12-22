@@ -87,6 +87,12 @@ const WIDTHS = [[390, 844, '手机'], [768, 1024, '平板'], [1280, 900, 'PC']];
 // UI_SHOTS=目录：在逐题核对、核答案的几个关键屏截图（给人看样子，不是断言）
 const SHOTS = process.env.UI_SHOTS;
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
+// 整个在屏幕里（上下左右都不出界）
+const inView = async (loc) => {
+  const b = await loc.boundingBox({ timeout: 3000 }).catch(() => null);
+  const v = loc.page().viewportSize();
+  return Boolean(b) && b.x >= 0 && b.y >= 0 && b.x + b.width <= v.width && b.y + b.height <= v.height;
+};
 const shot = async (page, label, name) => { if (SHOTS) await page.screenshot({ path: `${SHOTS}/${label}-${name}.png` }); };
 try {
   for (const [width, height, label] of WIDTHS) {
@@ -462,6 +468,7 @@ try {
       await page.waitForURL(/\/admin\/import\/imp-/, { timeout: 30000 });
       await tick(page);
       check('PC｜段落翻译拆完、进了核对', await shows(review, 20000), true);
+      const paraJob = new URL(page.url()).pathname.split('/').pop();
       await page.locator('[data-testid="review-mode-pages"]').click();
       // 题目整行加粗：读出来的文字里标着【加粗】交给拆题，给人看的原文里去掉记号、加粗显示（2026-12-20）
       await page.locator('summary', { hasText: '看这一段的原文' }).click();
@@ -548,6 +555,81 @@ try {
       check('PC｜网络好了：接着刷，"正在重连"那行没了（刷新没有停）', await stale.waitFor({ state: 'hidden', timeout: 25000 }).then(() => true).catch(() => false), true);
       check('PC｜（前提）刷新进度那几次确实被掐断了，而且自动重试过（不止 1 次）', gets > 1, true);
       await api(`/admin/import/jobs/${bj}/abandon`, 'POST', {});
+
+      // 按采分点判的题（段落翻译、名词解释、简答、论述）在核答案页：逐点列出来、能就地改、能撤销（2026-12-22）。
+      // 以前这一页只看 answer，这类题一律"还没有答案"、「对」点不了，「改」了也没改到判分用的采分点。
+      // 用户在手机上核，所以在手机宽度走；替身拆的采分点不出自资料，正好排进有疑点的
+      const paraIssues = (await api(`/admin/import/jobs/${paraJob}`)).issues.filter((i) => !i.resolved).map((i) => i.id);
+      if (paraIssues.length) await api(`/admin/import/jobs/${paraJob}/issues/resolve`, 'POST', { ids: paraIssues });
+      const paraExam = (await api(`/admin/import/jobs/${paraJob}/commit`, 'POST', {})).examId;
+      await api(`/admin/bank/exams/${paraExam}/ai-answers`, 'POST', {});
+      const paraPoints = async () => (await api(`/admin/bank/exams/${paraExam}`)).sections.flatMap((s) => s.questions)[0];
+      const aiPts = (await paraPoints()).items.map((it) => it.answer);
+      check('手机｜（前提）段落翻译入库了，AI 拆了不止一个采分点', Boolean(paraExam) && aiPts.length > 1, true);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${BASE}/admin/bank?course=pubeng-main`, { waitUntil: 'networkidle' });
+      const goPara = page.locator(`[data-testid="list-answers"][href="/admin/bank/${paraExam}/answers"]`);
+      await goPara.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+      await shot(page, '手机', 'list');
+      check('手机｜章节列表里这一章（答案没确认）默认的按钮是「核答案」', await shows(goPara), true);
+      await goPara.click({ timeout: 3000 }).catch(() => {});
+      const pCard = page.locator('[data-testid="answers-card"]');
+      const pList = page.locator('[data-testid="answers-points"] li');
+      check('手机｜采分点一条条列出来、和库里的一样，「对」点得动',
+        `${await shows(pCard)}/${(await pList.allInnerTexts()).map((t) => t.trim()).join('|')}/${await page.locator('[data-testid="answers-ok"]').isEnabled({ timeout: 3000 }).catch(() => false)}`,
+        `true/${aiPts.join('|')}/true`);
+      check('手机｜疑点说清哪几个采分点资料里找不到；资料上的答案展开着、能对着看',
+        `${(await textOf(page.locator('[data-testid="answers-reason"]').first())).includes(`第 ${aiPts.map((_, k) => k + 1).join('、')} 个采分点在资料答案里找不到`)}/${await shows(page.locator('[data-testid="answers-reference"] .passage', { hasText: LONG_ANS[1] }))}`, 'true/true');
+      await shot(page, '手机', 'points-card');
+      await page.locator('[data-testid="answers-fix"]').click();
+      const pRows = page.locator('.points-editor .point-row');
+      check('手机｜点「改」：每个采分点一个框；改的时候没有「对」（按下去确认的是改之前的）',
+        `${await shows(pRows.first())}/${await pRows.count()}/${await page.locator('[data-testid="answers-ok"]').count()}`, `true/${aiPts.length}/0`);
+      await pRows.nth(0).locator('textarea').fill(LONG_ANS[0]);
+      await pRows.nth(1).locator('button', { hasText: '删除这一点' }).click();
+      await page.locator('.points-editor button', { hasText: '加一个采分点' }).click();
+      check('手机｜新加的一点还空着时存不了', await page.locator('[data-testid="answers-fix-save"]').isDisabled(), true);
+      await pRows.last().locator('textarea').fill(LONG_ANS[2]);
+      check('手机｜改采分点那一屏不横向滚动', await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+      await shot(page, '手机', 'points-edit');
+      // 几个采分点加起来比一屏长：滚到最上面，保存也整个在屏幕里、按得到；平时那份只读的列表收起来了
+      await page.evaluate(() => window.scrollTo(0, 0));
+      check('手机｜改采分点时保存贴在屏幕底下、整个看得见；只读的采分点列表收起来',
+        `${await inView(page.locator('[data-testid="answers-fix-save"]'))}/${await pList.count()}`, 'true/0');
+      await page.locator('[data-testid="answers-fix-save"]').click();
+      const pToast = page.locator('[data-testid="answers-toast"]');
+      const edited = [LONG_ANS[0], ...aiPts.slice(2), LONG_ANS[2]];
+      check('手机｜存完自动确认：说改了哪一题', `${await shows(pToast.filter({ hasText: '已改并确认' }))}/${await shows(page.locator('[data-testid="answers-no-flagged"]'))}`, 'true/true');
+      const afterFix = await paraPoints();
+      check('手机｜库里判分用的采分点真的改了：第 1 点换了字、第 2 点删了、多了新加的一点，已确认',
+        `${afterFix.items.map((it) => it.answer).join('|')}/${afterFix.answer_state}`, `${edited.join('|')}/已确认`);
+      await page.locator('[data-testid="answers-undo"]').click();
+      check('手机｜撤销：这道题回到眼前', await shows(pCard), true);
+      const undone = await paraPoints();
+      check('手机｜  采分点改回原来那几条（删掉的加回来排在最后）、退回待核',
+        `${undone.items.map((it) => it.answer).join('|')}/${undone.answer_state}`, `${[aiPts[0], ...aiPts.slice(2), aiPts[1]].join('|')}/待核`);
+      await page.locator('[data-testid="answers-ok"]').click();
+      check('手机｜点「对」：说确认了几个采分点，这一章核完了、给「发布」',
+        `${await shows(pToast.filter({ hasText: `已确认（${aiPts.length} 个采分点）` }))}/${await shows(page.locator('[data-testid="answers-publish"]'))}`, 'true/true');
+      await shot(page, '手机', 'points-done');
+      // 核完一章接着核下一章：前面 Word 那一章的答案还没确认
+      const nextBtn = page.locator('[data-testid="answers-next-exam"]');
+      check('手机｜下一章的按钮整个在屏幕里（章名长就折行，不顶出去）', `${await inView(nextBtn)}/${await noOverflow(page)}`, 'true/true');
+      const nextHref = await nextBtn.getAttribute('href', { timeout: 5000 }).catch(() => null);
+      const wantNext = (await api('/admin/bank/exams?courseCode=pubeng-main')).exams
+        .filter((x) => x.exam_id !== paraExam && x.missing_answer_count > 0).map((x) => `/admin/bank/${x.exam_id}/answers`);
+      check('手机｜给了下一章的入口，是这门课里另一个还没核完的', `${wantNext.length > 0}/${wantNext.includes(nextHref)}`, 'true/true');
+      await nextBtn.click({ timeout: 3000 }).catch(() => {});
+      await page.waitForURL((u) => u.pathname === nextHref, { timeout: 5000 }).catch(() => {});
+      check('手机｜到了下一章：上一章的撤销条没带过来', `${new URL(page.url()).pathname === nextHref}/${await shows(page.locator('[data-testid="answers-head"]'))}/${await pToast.count()}`, 'true/true/0');
+      // 核完回到章节列表：「已确认答案」是满的（以前那一栏叫「已校对」，核完、发布了还是 0，用户 2026-12-22 要改的）
+      await page.goto(`${BASE}/admin/bank?course=pubeng-main`, { waitUntil: 'networkidle' });
+      const paraRow = page.locator('table.table tbody tr').filter({ has: page.locator(`[data-testid="list-bank"][href="/admin/bank/${paraExam}"]`) });
+      await paraRow.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+      check('手机｜核完回到章节列表：这一章已确认 1 / 1，不再给「核答案」',
+        `${(await paraRow.locator('td[data-label="已确认答案"]').innerText({ timeout: 3000 }).catch(() => '没有')).trim()}／${await paraRow.locator('[data-testid="list-answers"]').count()}`, '1 / 1／0');
+      await shot(page, '手机', 'list-after');
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // 模型把选项丢了（2026-12 用户的 Word 资料：62 处「选项不齐，认出 0 个」）。拆题时已经自动从原文找回；
       // 这次上线之前拆好的草稿选项是空的，核对页上一键找回。在手机宽度上点（用户是在手机上核对的）

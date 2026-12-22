@@ -73,11 +73,12 @@ queue() { A "$BASE/admin/bank/exams/$1/answer-queue"; }
 
 N=$(node -e "import('./src/ocr-bench/truth-data.js').then(({ TRUTH_PAGES }) => console.log(TRUTH_PAGES.find((x) => x.page === 121).questions.length))")
 echo "  （转写稿第 121 页 $N 题）"
-[ "$N" -ge 12 ] || { echo "第 121 页不到 12 题，下面挑的题号不够用"; exit 1; }
+[ "$N" -ge 16 ] || { echo "第 121 页不到 16 题，下面挑的题号不够用"; exit 1; }
 # 挑的几道题（题号都在 1..N 里）：
 #   第 2 题  书上手写 B（AI 答 A → 不一致）     第 4 题  书上手写 A（和 AI 一样 → 不算疑点）
 #   第 6 题  题干带【低把握】→ AI 说拿不准       第 8 题  题干带【题面坏】→ AI 说题面有问题
-#   第 12 题 之后把题型改成按采分点批的「词组翻译」、又没有采分点 → 整组确认时标准答案自检过不了
+#   第 12 题 之后把题型改成按采分点批的「词组翻译」、第 2 个采分点没有内容 → 整组确认时标准答案自检过不了
+#   第 13–16 题 最后那段改成按采分点批的题（没有资料答案 / 一个采分点都没有 / 采分点都出自资料 / 有一点资料里没有）
 # 答案页只有第 1–10 题，第 2、5 题书上是 B（AI 是 A）
 
 echo
@@ -179,7 +180,13 @@ check "队列头上报与原书一致率（比了 10 题）" "$(jq -r '"\(.bookC
 
 echo
 echo "== 其余整组确认：混进来的有疑点的、自检过不了的留下 =="
-exec_sql "UPDATE questions SET question_type = 'phrase_translate' WHERE question_id = '$(qid_of 12)';"
+to_points() {   # $1 题号，后面每个参数一个采分点：改成按采分点批的题，answer 留空（AI 拆采分点落库就是这样）
+  local q; q=$(qid_of "$1"); shift
+  local sql="UPDATE questions SET question_type = 'phrase_translate', answer = NULL, options = NULL WHERE question_id = '$q'; DELETE FROM question_items WHERE question_id = '$q';" i=0 p
+  for p in "$@"; do i=$((i+1)); sql="$sql INSERT INTO question_items (question_id, item_ord, subject_id, item_kind, weight, answer) SELECT question_id, $i, subject_id, 'SCORE_POINT', 1, '$p' FROM questions WHERE question_id = '$q';"; done
+  exec_sql "$sql"
+}
+to_points 12 '等候某人' ''
 queue "$EXAM" > "$WORK/q.json"
 REST=$(jq -c '[.rest[].questionId]' "$WORK/q.json")
 NREST=$(jq -r '.rest | length' "$WORK/q.json")
@@ -188,7 +195,7 @@ check "名单为空 → 400" "$(code -X POST "$BASE/admin/bank/exams/$EXAM/confi
 SMUGGLE=$(jq -nc --argjson r "$REST" --arg q "$(qid_of 8)" '$r + [$q]')
 check "整组确认（名单里混进第 8 题）→ 200，确认 $((NREST - 1)) 题，留下第 8、12 题" \
   "$(code -X POST "$BASE/admin/bank/exams/$EXAM/confirm-rest" -H "Authorization: Bearer $ADMIN" -d "{\"ids\":$SMUGGLE}")/$(jq -r '"\(.confirmed)/\([.kept[].ord] | sort | join(","))"' "$WORK/last.json")" "200/$((NREST - 1))/8,12"
-check "第 12 题留下的原因是自检：没有采分点" "$(jq -r '[.kept[] | select(.ord == 12) | .reason] | first | contains("没有采分点")' "$WORK/last.json")" "true"
+check "第 12 题留下的原因是自检：第 2 个采分点没有内容" "$(jq -r '[.kept[] | select(.ord == 12) | .reason] | first | contains("第 2 个采分点没有内容")' "$WORK/last.json")" "true"
 check "第 8、12 题还是待核；确认的都有确认人" \
   "$(one "SELECT answer_state FROM questions WHERE question_id = '$(qid_of 8)';")/$(one "SELECT answer_state FROM questions WHERE question_id = '$(qid_of 12)';")/$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '$EXAM' AND answer_state = '已确认' AND answer_reviewed_by IS NULL;")" "待核/待核/0"
 check "已确认 = 7 + $((NREST - 1))" "$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '$EXAM' AND answer_state = '已确认';")" "$((7 + NREST - 1))"
@@ -218,6 +225,54 @@ ST0=$(one "SELECT status FROM exams WHERE exam_id = '$EXAM';")
 check "队列带着发布状态：没发布时和库里一样（不是已发布）；发布 → 200 之后是已发布；撤回又回去" \
   "$([ "$ST0" != 已发布 ] && echo 没发布)/$(queue "$EXAM" | jq -r '.exam.status')/$(code -X POST "$BASE/admin/bank/exams/$EXAM/publish" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.exam.status')/$(code -X POST "$BASE/admin/bank/exams/$EXAM/unpublish" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.exam.status')" \
   "没发布/$ST0/200/已发布/200/$ST0"
+
+echo
+echo "== 按采分点判的题（名词解释、简答、论述，2026-12-22）：采分点就是答案，和资料一大段答案逐点比 =="
+# 以前这类题在核答案页一律"还没有答案"、「对」点不了——只看 answer 和各空，没看采分点
+BOOK15='意义学习的条件有两个。1.外部条件：学习材料本身要具有逻辑意义，能够和学习者原有的观念联系起来。2.内部条件：学习者要有意义学习的心向，原有认知结构里要有适当的观念。'
+to_points 13 '等候某人' '指在原地不动地等'
+to_points 14
+to_points 15 '外部条件：学习材料具有逻辑意义' '内部条件：学习者有意义学习的心向' '原有认知结构里有适当的观念'
+to_points 16 '外部条件：学习材料具有逻辑意义' '教师的奖励和惩罚要及时'
+for no in 13 14 15 16; do exec_sql "UPDATE questions SET answer_state = '待核', answer_reviewed_by = NULL, answer_reviewed_at = NULL WHERE question_id = '$(qid_of $no)';"; done
+for no in 15 16; do exec_sql "UPDATE answer_review_flags SET book_answer = '$BOOK15' WHERE question_id = '$(qid_of $no)';"; done
+queue "$EXAM" > "$WORK/q.json"
+check "有疑点的：题面坏的 8 → 有一点资料里没有的 16 → 一个采分点都没有的 14；采分点齐的 13、都出自资料的 15 没有疑点" \
+  "$(jq -r '"\([.flagged[] | "\(.ord):\([.reasons[].kind] | join("+"))"] | join(","))/\([.rest[].ord] | join(","))"' "$WORK/q.json")" "8:stem,16:book,14:missing/12,13,15"
+check "第 16 题说清是第 2 个采分点资料里找不到（不是把两大段都抄一遍）" \
+  "$(jq -r '[.flagged[] | select(.ord == 16) | .reasons[0].text] | first | (contains("第 2 个采分点")) and (contains("第 1") | not)' "$WORK/q.json")" "true"
+check "第 14 题说的是没有采分点，不是没有答案" "$(jq -r '[.flagged[] | select(.ord == 14) | .reasons[0].text] | first | contains("还没有采分点")' "$WORK/q.json")" "true"
+check "队列逐点带着采分点（序号、权重）和拆它依据的资料答案；选择题不带" \
+  "$(jq -r '([.flagged[] | select(.ord == 16) | "\(.points | map("\(.ord)x\(.weight)") | join(","))/\(.reference | startswith("意义学习的条件"))"] | first) + "/" + ([.flagged[] | select(.ord == 8) | .points] | first | tostring)' "$WORK/q.json")" "1x1,2x1/true/null"
+check "核对单里第 13 题的答案是两个采分点" "$(curl -s "$BASE/admin/bank/exams/$EXAM/checklist" -H "Authorization: Bearer $ADMIN" | grep '第 13 题' | grep -c '1）等候某人；2）指在原地不动地等')" "1"
+check "其余里的 13、15 一下确认（自检也过），第 12 题照旧留下" \
+  "$(code -X POST "$BASE/admin/bank/exams/$EXAM/confirm-rest" -H "Authorization: Bearer $ADMIN" -d "{\"ids\":$(jq -c '[.rest[].questionId]' "$WORK/q.json")}")/$(jq -r '"\(.confirmed)/\([.kept[].ord] | join(","))"' "$WORK/last.json")" "200/2/12"
+check "有疑点的混进整组确认：16、14 都留下" \
+  "$(code -X POST "$BASE/admin/bank/exams/$EXAM/confirm-rest" -H "Authorization: Bearer $ADMIN" -d "{\"ids\":[\"$(qid_of 14)\",\"$(qid_of 16)\"]}")/$(jq -r '"\(.confirmed)/\([.kept[].ord] | sort | join(","))"' "$WORK/last.json")" "200/0/14,16"
+# 答案页上是一大段、采分点是压短的几条：算一致（都出自书上），但不逐字一样，不替人确认
+exec_sql "UPDATE questions SET answer_state = '待核' WHERE question_id = '$(qid_of 15)';"
+check "答案页比对多个采分点的题：出自书上的算一致、不替人确认；不出自书上的算不一致" \
+  "$(to_points 15 'outer' 'inner'; answer_page "$EXAM" 'STUBANS:15-16:outer_and_inner')/$(jq -r '"\(.same)/\([.diff[].ord] | join(","))"' "$WORK/last.json")/$(one "SELECT answer_state FROM questions WHERE question_id = '$(qid_of 15)';")" "200/1/16/待核"
+
+echo
+echo "== 核完一章：这一页处理不了的说出来、接着给下一章 =="
+check "没有存疑记录、没有存疑的题、这门课别的章都没有要核的" "$(queue "$EXAM" | jq -r '"\(.openNotes)/\(.held)/\(.nextExam)"')" "0/0/null"
+exec_sql "INSERT INTO exam_parsing_notes (exam_id, note, note_kind) VALUES ('$EXAM', '第 3 题原件看不清', '解析存疑');
+UPDATE questions SET status = '存疑' WHERE question_id = '$(qid_of 14)';
+INSERT INTO exams (exam_id, course_code, title, order_key, label, origin, year, month, status) SELECT 'next-ch', course_code, '下一章', order_key + 1, '下一章', origin, year, month, '待校对' FROM exams WHERE exam_id = '$EXAM';
+INSERT INTO questions (question_id, section_id, exam_id, course_code, section_type, ord, question_type, stem, answer_state, subject_id) SELECT 'next-q' || ord, section_id, 'next-ch', course_code, section_type, ord, question_type, stem, CASE WHEN ord = 1 THEN '已确认' ELSE '待核' END, subject_id FROM questions WHERE exam_id = '$EXAM' AND ord <= 3;"
+check "存疑记录 1 条、存疑的题 1 道、下一章还有 2 道没确认" "$(queue "$EXAM" | jq -r '"\(.openNotes)/\(.held)/\(.nextExam | "\(.examId):\(.label):\(.pending)")"')" "1/1/next-ch:下一章:2"
+missing() { A "$BASE/admin/bank/exams" | jq -r --arg e "$1" '.exams[] | select(.exam_id == $e) | .missing_answer_count'; }
+confirmed() { A "$BASE/admin/bank/exams" | jq -r --arg e "$1" '.exams[] | select(.exam_id == $e) | .confirmed_count'; }
+# 「已确认答案」数的是答案状态，不是旧校对页手动勾的「标记为已校对」（以前整章确认、发布了还显示 0 / 7）
+exec_sql "UPDATE questions SET reviewed = CASE WHEN question_id = 'next-q1' THEN 0 ELSE 1 END WHERE exam_id = 'next-ch';"
+check "章节列表：下一章已确认 1 道（勾了「已校对」但答案没确认的两道不算）" "$(confirmed next-ch)" "1"
+check "章节列表：下一章 2 道没确认；停用一道之后剩 1 道（停用的不用核，不然列表一直叫人去核）" \
+  "$(missing next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q2/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(missing next-ch)" "2/200/1"
+check "停用没确认的，已确认的还是 1 道；把确认了的那道也停用，就是 0；恢复又是 1" \
+  "$(confirmed next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q1/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(confirmed next-ch)/$(code -X POST "$BASE/admin/bank/questions/next-q1/restore" -H "Authorization: Bearer $ADMIN" -d '{}')/$(confirmed next-ch)" "1/200/0/200/1"
+check "最后一道也停用：不再是「下一章」" "$(code -X POST "$BASE/admin/bank/questions/next-q3/retire" -H "Authorization: Bearer $ADMIN" -d '{}')/$(queue "$EXAM" | jq -r '.nextExam')" "200/null"
+exec_sql "DELETE FROM questions WHERE exam_id = 'next-ch'; DELETE FROM exams WHERE exam_id = 'next-ch';"
 
 echo
 echo "== 删内容组：疑点一起删 =="

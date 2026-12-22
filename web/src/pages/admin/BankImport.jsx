@@ -212,14 +212,15 @@ export default function BankImport() {
             {aiResult?.ok
               ? ` AI 生成了 ${aiResult.generated} 道候选答案，全部落在「待核」。`
               : ' 还没有答案。'}
-            <strong>逐题人工确认之后才能发布。</strong>
+            <strong>答案确认之后才能发布</strong>：有疑点的一题一题看，没有疑点的最后一下全部确认。
           </Alert>
           )}
           <ParseReport title="入库结果" data={result} />
           {aiResult ? <AiReport data={aiResult} /> : null}
+          <p className="small">题面、考点有错，去<Link to={`/admin/bank/${result.groupId}`} data-testid="imp-bank">校对页</Link>改（整章列出来）。</p>
           <div className="sticky-actions">
-            <button className="btn" onClick={() => navigate(`/admin/bank/${result.groupId}`)}>
-              去校对这一章
+            <button className="btn" data-testid="imp-answers" onClick={() => navigate(`/admin/bank/${result.groupId}/answers`)}>
+              去核答案
             </button>
             <button className="btn ghost" onClick={() => {
               setResult(null); setAiResult(null); setPreview(null); setFile(null);

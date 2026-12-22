@@ -6,6 +6,7 @@
 //   - 答案没确认时"已发布"这个选项是不是真的点不了（disabled 属性在 DOM 里）
 //   - 三种宽度下新加的那一列会不会把表格撑出横向滚动条
 import { chromium } from 'playwright';
+import { readFileSync } from 'node:fs';
 import { chromePath } from './lib/chrome.mjs';
 
 const BASE = process.env.UI_BASE;
@@ -21,6 +22,9 @@ const BIO_SUBJECT = process.env.UI_BIO_SUBJECT;
 const EN_SUBJECT = process.env.UI_EN_SUBJECT;
 const BIO_KPS = JSON.parse(process.env.UI_BIO_KPS);
 const EN_KPS = JSON.parse(process.env.UI_EN_KPS);
+// 那一章英语有几道题：从题库文件现算
+const EN_N = JSON.parse(readFileSync(new URL(`../../data/subjects/english/groups/${EN_GROUP}.json`, import.meta.url), 'utf8'))
+  .sections.reduce((n, s) => n + s.questions.length, 0);
 const sorted = (xs) => JSON.stringify([...xs].sort());
 // 2026-10-07：ui-n6.sh 把一道已发布的英语题的答案清空了（内容组 + 题号），看板要把它点出来
 const BROKEN_WHERE = process.env.UI_BROKEN_WHERE;
@@ -96,6 +100,26 @@ try {
       await page.locator('table.table td[data-label="缺答案"]').count(), rows);
     check(`${label}｜列表确实有行（否则上一条是空断言）`, rows > 0, true);
     check(`${label}｜列表不横向滚动`, await noHScroll(page), true);
+    // 还有答案没确认的章节，默认的按钮是「核答案」；都确认了的只有「校对页」（2026-12-22）
+    const bioRow = page.locator('table.table tbody tr', { hasText: BIO_LABEL });
+    const enRow = page.locator('table.table tbody tr', { hasText: '英语' }).first();
+    const btns = async (row) => (await row.locator('a.btn').allInnerTexts()).map((t) => t.trim()).join(',');
+    check(`${label}｜生化那一章（全是待核）：「核答案」在前、「校对页」留着；英语（都确认了）只有「校对页」`,
+      `${await btns(bioRow)}/${await btns(enRow)}`, '核答案,校对页/校对页');
+    // 「已确认答案」一栏（2026-12-22：以前是「已校对」，数的是手动勾的标记，整章确认、发布了还是 0）
+    const conf = (row) => row.locator('td[data-label="已确认答案"]').innerText({ timeout: 3000 }).then((t) => t.trim()).catch(() => '没有');
+    const enExam = page.locator('table.table tbody tr').filter({ has: page.locator(`a[href="/admin/bank/${EN_GROUP}"]`) });
+    check(`${label}｜「已确认答案」：生化一道都没确认，英语那一章全部确认了；没有「已校对」这一栏了`,
+      `${await conf(bioRow)}／${await conf(enExam)}／${await page.locator('table.table td[data-label="已校对"]').count()}`,
+      `0 / ${WANT_UNREVIEWED}／${EN_N} / ${EN_N}／0`);
+    const abox = await bioRow.locator('[data-testid="list-answers"]').boundingBox().catch(() => null);
+    const bbox = await bioRow.locator('[data-testid="list-bank"]').boundingBox().catch(() => null);
+    check(`${label}｜  两个按钮都整个在屏幕里、没有叠在一起`,
+      Boolean(abox && bbox) && abox.x >= 0 && Math.max(abox.x + abox.width, bbox.x + bbox.width) <= width
+        && (abox.x + abox.width <= bbox.x || abox.y + abox.height <= bbox.y), true);
+    await bioRow.locator('[data-testid="list-answers"]').click().catch(() => {});
+    await page.waitForURL((u) => u.pathname.endsWith('/answers'), { timeout: 10000 }).catch(() => {});
+    check(`${label}｜  点「核答案」进的是这一章的核答案页`, new URL(page.url()).pathname, `/admin/bank/${BIO_GROUP}/answers`);
 
     // ── 校对页：待核徽标 + 发布门 ──
     await page.goto(`${BASE}/admin/bank/${BIO_GROUP}`, { waitUntil: 'networkidle' });

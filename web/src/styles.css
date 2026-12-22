@@ -979,6 +979,10 @@ button.answer-opt:disabled { cursor: default; opacity: .7; }
 
 /* 核答案（第三期 D）：AI 的答案大字，对 / 改两个大按钮在屏幕下半部（手机单手能点） */
 .answer-big { font-size: 28px; font-weight: 700; color: var(--primary); overflow-wrap: anywhere; }
+/* 按采分点判的题（名词解释、简答、论述）逐点列出来：一段一段的话，不用上面那种大字 */
+.answer-points { margin: 4px 0 8px; padding-left: 22px; display: grid; gap: 6px; font-weight: 600; overflow-wrap: anywhere; }
+/* 章名可长可短，手机上要折行（按钮默认不折行，会顶出屏幕） */
+.answer-next { white-space: normal; height: auto; padding-top: 10px; padding-bottom: 10px; text-align: center; }
 .answer-opt { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .answer-opt.picked { border-color: var(--primary); background: var(--primary-tint); font-weight: 600; }
 .answer-actions { display: flex; gap: 10px; }

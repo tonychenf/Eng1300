@@ -150,7 +150,12 @@ export function SubjectSetup() {
   const action = (key) => {
     switch (key) {
       case 'upload': return (<span className="row" style={{ gap: 6 }}><Link className="btn sm" to={`/admin/import/new?subject=${s.code}`}>拍照导入</Link><Link className="btn ghost sm" to={`/admin/bank/import?subject=${s.code}`}>传题库文件</Link></span>);
-      case 'answers': return <Link className="btn sm" to={`/admin/bank?course=${cl.course?.courseCode || ''}`}>去核答案</Link>;
+      case 'answers': return !cl.items.groups ? null : (
+        <Link className="btn sm" data-testid="setup-answers"
+          to={cl.items.nextPending ? `/admin/bank/${cl.items.nextPending.examId}/answers` : `/admin/bank?course=${cl.course?.courseCode || ''}`}>
+          {cl.items.nextPending ? '去核答案' : '看各章'}
+        </Link>
+      );
       case 'template': return <Link className="btn sm" to={`/admin/subjects/${id}/template`}>配组卷模板</Link>;
       case 'publish': return (
         <button className="btn sm" onClick={publishAll} disabled={Boolean(busy)} data-testid="publish-all">

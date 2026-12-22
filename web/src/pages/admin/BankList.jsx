@@ -67,7 +67,7 @@ export default function BankList() {
           <table className="table responsive">
             <thead>
               <tr>
-                <th>内容组</th><th>课程</th><th>题量</th><th>已校对</th>
+                <th>内容组</th><th>课程</th><th>题量</th><th>已确认答案</th>
                 <th>缺答案</th><th>存疑</th><th>状态</th><th></th>
               </tr>
             </thead>
@@ -79,7 +79,9 @@ export default function BankList() {
                   <td data-label="内容组">{e.label || e.title}</td>
                   <td data-label="课程">{e.course_name}</td>
                   <td data-label="题量">{e.question_count}</td>
-                  <td data-label="已校对">{e.reviewed_count} / {e.question_count}</td>
+                  {/* 以前这里数的是旧校对页里手动勾的「标记为已校对」：核答案页整章确认、发布了还是 0 / 7（用户 2026-12-22）。
+                      分母不算停用的，和「缺答案」同一套口径——停用一道的章节核完了也是满的 */}
+                  <td data-label="已确认答案">{e.confirmed_count} / {e.confirmed_count + e.missing_answer_count}</td>
                   <td data-label="缺答案">
                     {e.missing_answer_count > 0
                       ? <span className="badge warn">{e.missing_answer_count}</span>
@@ -92,7 +94,13 @@ export default function BankList() {
                   </td>
                   <td data-label="状态"><StatusBadge status={e.status} /></td>
                   <td data-label="">
-                    <Link className="btn ghost sm" to={`/admin/bank/${e.exam_id}`}>校对</Link>
+                    {/* 还有答案没确认的，默认进核答案（一屏一题、只出有疑点的）；整章平铺的校对页留着，改题面、考点用
+                        （用户 2026-12-22：从这里点开的一直是旧校对页，"还是需要一个个点校对"） */}
+                    <span className="row" style={{ gap: 6 }}>
+                      {e.missing_answer_count > 0
+                        ? <Link className="btn sm" to={`/admin/bank/${e.exam_id}/answers`} data-testid="list-answers">核答案</Link> : null}
+                      <Link className="btn ghost sm" to={`/admin/bank/${e.exam_id}`} data-testid="list-bank">校对页</Link>
+                    </span>
                   </td>
                 </tr>
               ))}
