@@ -4,6 +4,7 @@ import { getToken, get, patch, post } from '../../api.js';
 import { Alert, Loading, PageHead } from '../../components/ui.jsx';
 import { prepareUpload } from '../../lib/photo-qc.js';
 import { optionLetter } from '../../lib/review-queue.js';
+import { PointsEditor, pointsPatch } from '../../components/PointsEditor.jsx';
 
 // 核答案模式（改进阶段 2 第三期 D，PRD 7.2）：/admin/bank/:examId/answers
 //   有疑点的一题一屏（题面有问题 → 和书上手写 / 原书答案页不一致 → AI 拿不准 → 还没答案）；
@@ -13,12 +14,20 @@ import { optionLetter } from '../../lib/review-queue.js';
 //   每一下都能撤销（答案、答案状态改回去；停用的恢复）；「上一题」回看刚处理的；电脑上 Enter / 选项字母 / ← 也行。
 //   从导入页过来（?from=import）是第 2 步，导入页出答案的结果带过来显示。
 // 「对」「改」走校对页那个保存接口（带标准答案自检、确认留痕），不另写一套。
+// 三个入口都进这里（2026-12-22，用户："按上面两条改"）：导入资料入库之后、上传题库之后 / 开课引导的「去核答案」、
+// 章节列表里还有答案没确认的章节。按采分点判的题（名词解释、简答、论述）逐点列出来，「改」就地增删改采分点；
+// 改题面、考点、勾掉存疑记录还在校对页。这一章核完了，接着给下一章的入口。
 
 const REASON_BADGE = { stem: 'danger', book: 'danger', hand: 'warn', unsure: 'warn', missing: 'gray' };
 const inputItems = (q) => (q.items || []).filter((it) => it.kind === 'BLANK' || it.kind === 'OPTION');
 
+// 核完一章点「下一章」还是这个页面：按章重建，上一章的撤销、回看记录不带过去
 export default function AnswerReview() {
   const { examId } = useParams();
+  return <Review key={examId} examId={examId} />;
+}
+
+function Review({ examId }) {
   const location = useLocation();
   const [sp] = useSearchParams();
   const fromImport = sp.get('from') === 'import';
@@ -66,12 +75,13 @@ export default function AnswerReview() {
     return [...flagged.slice(i + 1), ...flagged.slice(0, Math.max(0, i))].map((x) => x.questionId);
   };
   const qPath = (q) => `/admin/bank/questions/${q.questionId}`;
-  // 撤销：答案、答案状态都改回处理之前（没有选项的多空题逐空改回）
-  const revert = (q) => () => act('撤销', () => patch(qPath(q), {
+  // 撤销：答案、答案状态都改回处理之前（没有选项的多空题逐空改回；采分点逐点改回、增删的反过来做）
+  const revert = (q, saved = {}) => () => act('撤销', () => patch(qPath(q), {
     answerState: q.answerState,
-    ...(!q.options && inputItems(q).length
-      ? { items: inputItems(q).map((it) => ({ ord: it.ord, answer: it.answer })) }
-      : { answer: q.answer }),
+    ...(q.points ? undoPoints(q, saved)
+      : !q.options && inputItems(q).length
+        ? { items: inputItems(q).map((it) => ({ ord: it.ord, answer: it.answer })) }
+        : { answer: q.answer }),
   }));
   function handled(q, did, run) {
     const entry = { q, did, run };
@@ -82,7 +92,7 @@ export default function AnswerReview() {
   async function ok(q) {
     const next = after(q);
     if (!(await act('确认', () => patch(qPath(q), { answerState: '已确认' })))) return;
-    handled(q, `第 ${q.ord} 题已确认（${q.answer}）`, revert(q));
+    handled(q, `第 ${q.ord} 题已确认（${q.points ? `${q.points.length} 个采分点` : q.answer}）`, revert(q));
     setNav(next);
   }
   async function choose(q, letter) {
@@ -95,7 +105,7 @@ export default function AnswerReview() {
   async function fixed(q, body) {
     const next = after(q);
     if (!(await act('改答案', () => patch(qPath(q), { ...body, answerState: '已确认' })))) return;
-    handled(q, `第 ${q.ord} 题已改并确认`, revert(q));
+    handled(q, `第 ${q.ord} 题已改并确认`, revert(q, body));
     setNav(next);
   }
   async function retire(q) {
@@ -191,7 +201,10 @@ export default function AnswerReview() {
   return (
     <>
       <PageHead title="核答案" desc={data.exam.label} />
-      <p className="small"><Link to={`/admin/bank/${examId}`}>← 回到校对页</Link></p>
+      <p className="small row" style={{ gap: 12, flexWrap: 'wrap' }}>
+        <Link to="/admin/bank">← 章节列表</Link>
+        <Link to={`/admin/bank/${examId}`} data-testid="answers-to-bank">改题面、考点：去校对页</Link>
+      </p>
       {fromImport ? <p className="small muted" data-testid="answers-step" style={{ margin: '0 0 8px' }}>导入的第 2 步：① 题面 ✓ → <b>② 核答案</b></p> : null}
       {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
       {msg ? <div style={{ marginBottom: 12 }} data-testid="answers-msg"><Alert kind="success">{msg}</Alert></div> : null}
@@ -201,7 +214,7 @@ export default function AnswerReview() {
           <strong className="small" data-testid="answers-progress">
             {flagged.length ? `还剩 ${flagged.length} 道有疑点的要看` : '有疑点的都看完了'} · 已确认 {data.confirmed} / 共 {data.total} 题
           </strong>
-          {data.bookCompare ? <span className="tiny muted" data-testid="answers-book-rate">与原书答案页一致 {(data.bookCompare.rate * 100).toFixed(1)}%（比了 {data.bookCompare.compared} 题）</span> : null}
+          {data.bookCompare ? <span className="tiny muted" data-testid="answers-book-rate">和资料、书上的答案一致 {(data.bookCompare.rate * 100).toFixed(1)}%（比了 {data.bookCompare.compared} 题）</span> : null}
         </div>
         <div className="queue-bar" aria-hidden="true"><span style={{ width: `${pct}%` }} /></div>
         <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
@@ -257,17 +270,37 @@ export default function AnswerReview() {
             </>
           ) : null}
           <div>
-            <div className="tiny muted">AI 的答案</div>
-            <div className="answer-big" data-testid="answers-ai">{cur.answer ?? '（还没有答案）'}</div>
+            {cur.points ? (
+              <>
+                <div className="tiny muted">采分点（交卷后 AI 逐点判答到没有）</div>
+                {editing ? null : cur.points.length ? (
+                  <ol className="answer-points" data-testid="answers-points">
+                    {cur.points.map((p) => <li key={p.ord}>{p.answer || '（空的）'}{Number(p.weight) !== 1 ? <span className="tiny muted"> · 权重 {p.weight}</span> : null}</li>)}
+                  </ol>
+                ) : <div className="answer-big">（还没有采分点）</div>}
+                {cur.reference ? (
+                  <details className="small" open={!cur.points.length || cur.reasons.some((r) => r.kind === 'book')} data-testid="answers-reference">
+                    <summary>{cur.bookAnswer ? '资料上的答案' : '原来的参考答案'}</summary>
+                    <div className="passage tiny" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{cur.reference}</div>
+                  </details>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <div className="tiny muted">AI 的答案</div>
+                <div className="answer-big" data-testid="answers-ai">{cur.answer ?? '（还没有答案）'}</div>
+              </>
+            )}
             {cur.explanation ? <div className="small muted" style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>{cur.explanation}</div> : null}
           </div>
           {editing ? <Fix q={cur} busy={busy} onSave={(body) => fixed(cur, body)} /> : null}
-          <div className="answer-actions sticky">
+          {/* 正在改的时候不出「对」：按下去确认的是改之前的答案，刚敲的字就白敲了 */}
+          {editing ? null : <div className="answer-actions sticky">
             <button className="btn big" data-testid="answers-ok" disabled={Boolean(busy) || !cur.answer} onClick={() => ok(cur)}
-              title={cur.answer ? '' : '还没有答案：点选项或「改」填一个'}>✓ 对，下一题</button>
-          </div>
+              title={cur.answer ? '' : cur.points ? '还没有采分点：点「改」加上' : '还没有答案：点选项或「改」填一个'}>✓ 对，下一题</button>
+          </div>}
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            {cur.options ? null : <button className="btn ghost sm" data-testid="answers-fix" disabled={Boolean(busy)} onClick={() => setEditing(!editing)}>{editing ? '先不改' : '改'}</button>}
+            {cur.options && !cur.points ? null : <button className="btn ghost sm" data-testid="answers-fix" disabled={Boolean(busy)} onClick={() => setEditing(!editing)}>{editing ? '先不改' : '改'}</button>}
             <button className="btn ghost sm" data-testid="answers-retire" disabled={Boolean(busy)} onClick={() => retire(cur)}>删掉这道</button>
             <button className="btn ghost sm" data-testid="answers-back" disabled={!backEntry || Boolean(busy)} onClick={back}>上一题</button>
           </div>
@@ -275,18 +308,31 @@ export default function AnswerReview() {
       ) : (
         <div className="card card-pad stack" data-testid="answers-no-flagged" ref={top}>
           <strong>有疑点的都核完了</strong>
+          {data.openNotes || data.held ? (
+            <div data-testid="answers-notes"><Alert>
+              {data.openNotes ? `还有 ${data.openNotes} 条解析存疑记录没勾掉，勾完才能发布。` : ''}
+              {data.held ? `${data.held} 道题标着存疑，不随整章发布。` : ''}
+              {' '}<Link to={`/admin/bank/${examId}`}>去校对页处理</Link>
+            </Alert></div>
+          ) : null}
           {rest.length ? (
             <>
-              <p className="small" style={{ margin: 0 }}>其余 {rest.length} 道没有疑点（AI 有把握、和书上的不矛盾）。一下全部确认并发布这一章；每道先跑一遍标准答案自检，过不了的留下不发。</p>
+              <p className="small" style={{ margin: 0 }}>其余 {rest.length} 道没有疑点（AI 有把握、和书上的不矛盾）。{data.openNotes ? '一下全部确认' : '一下全部确认并发布这一章'}；每道先跑一遍标准答案自检，过不了的留下。</p>
               <div className="answer-actions">
-                <button className="btn big" data-testid="answers-confirm-publish" disabled={Boolean(busy)} onClick={() => confirmRest(true)}>其余 {rest.length} 道全部确认并发布</button>
+                {data.openNotes
+                  ? <button className="btn big" data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>其余 {rest.length} 道全部确认</button>
+                  : <button className="btn big" data-testid="answers-confirm-publish" disabled={Boolean(busy)} onClick={() => confirmRest(true)}>其余 {rest.length} 道全部确认并发布</button>}
               </div>
-              <div className="row" style={{ gap: 8 }}>
-                <button className="btn ghost sm" data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>只确认，先不发布</button>
-              </div>
+              {data.openNotes ? null : (
+                <div className="row" style={{ gap: 8 }}>
+                  <button className="btn ghost sm" data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>只确认，先不发布</button>
+                </div>
+              )}
             </>
           ) : data.exam.status === '已发布' ? (
             <p className="small" style={{ margin: 0 }} data-testid="answers-published">这一章已发布。改题、撤回发布在<Link to={`/admin/bank/${examId}`}>校对页</Link>。</p>
+          ) : data.openNotes ? (
+            <p className="small" style={{ margin: 0 }}>答案都确认了。</p>
           ) : (
             <>
               <p className="small" style={{ margin: 0 }}>答案都确认了，可以发布这一章。</p>
@@ -295,6 +341,9 @@ export default function AnswerReview() {
               </div>
             </>
           )}
+          {!rest.length && data.nextExam ? (
+            <Link className="btn ghost answer-next" data-testid="answers-next-exam" to={`/admin/bank/${data.nextExam.examId}/answers`}>接着核下一章：{data.nextExam.label}（{data.nextExam.pending} 道没确认）</Link>
+          ) : null}
           {backEntry ? <div className="row"><button className="btn ghost sm" data-testid="answers-back" onClick={back}>上一题</button></div> : null}
         </div>
       )}
@@ -311,10 +360,42 @@ export default function AnswerReview() {
   );
 }
 
+/** 撤销采分点的修改：改过的文字、权重改回去，新加的删掉，删掉的加回来（加在最后，先后不影响判分）。 */
+function undoPoints(q, saved) {
+  const removed = saved.removeItems || [];
+  // 新加的采分点的序号由服务端接着原来最大的往下排（admin-bank.js），照同一条规则算出来
+  const last = Math.max(0, ...q.points.map((p) => p.ord));
+  return {
+    items: q.points.filter((p) => !removed.includes(p.ord)).map((p) => ({ ord: p.ord, answer: p.answer, weight: p.weight })),
+    ...(saved.addItems?.length ? { removeItems: saved.addItems.map((_, k) => last + 1 + k) } : {}),
+    ...(removed.length ? { addItems: q.points.filter((p) => removed.includes(p.ord)).map((p) => ({ answer: p.answer, weight: p.weight })) } : {}),
+  };
+}
+
+function FixPoints({ q, busy, onSave }) {
+  const [points, setPoints] = useState(() => q.points.map((p) => ({ ord: p.ord, answer: p.answer || '', weight: String(p.weight ?? 1) })));
+  const [removed, setRemoved] = useState([]);
+  const ready = points.length && points.every((p) => p.answer.trim());
+  return (
+    <div className="stack">
+      <PointsEditor points={points} onChange={setPoints}
+        onRemove={(i) => {
+          if (points[i].ord !== null) setRemoved([...removed, points[i].ord]);
+          setPoints(points.filter((_, k) => k !== i));
+        }} />
+      {/* 几个采分点加起来比一屏长：保存也贴在屏幕底下，和平时「对」的位置一样 */}
+      <div className="answer-actions sticky">
+        <button className="btn big" disabled={Boolean(busy) || !ready} onClick={() => onSave(pointsPatch(points, removed))} data-testid="answers-fix-save">改好了，确认并下一题</button>
+      </div>
+    </div>
+  );
+}
+
 function Fix({ q, busy, onSave }) {
   const inputs = inputItems(q);
   const [text, setText] = useState(q.answer || '');
   const [blanks, setBlanks] = useState(inputs.map((it) => it.answer || ''));
+  if (q.points) return <FixPoints q={q} busy={busy} onSave={onSave} />;
   if (inputs.length) {
     return (
       <div className="stack">

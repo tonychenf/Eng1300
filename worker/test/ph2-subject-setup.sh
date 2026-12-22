@@ -268,6 +268,17 @@ A "$BASE/admin/subjects/$CP_ID/checklist" > "$WORK/cl1.json"
 check "发布前：状态是还不能用" "$(jq -r '.state' "$WORK/cl1.json")" "not_usable"
 check "待确认题数从库里现算" "$(jq -r '.items.pendingAnswers' "$WORK/cl1.json")" \
   "$(one "SELECT COUNT(*) FROM questions WHERE course_code = 'pecopy-main' AND answer_state <> '已确认' AND retired_at IS NULL;")"
+# 「去核答案」直接进第一个还没核完的章节：现算第一组、待核几道；把它剩下的停用之后换成第二组；都没有了就是空
+mapfile -t CP_GROUPS < <(sql "SELECT exam_id FROM exams WHERE course_code = 'pecopy-main' ORDER BY order_key, exam_id;" | jq -r '.[0].results[].exam_id')
+check "（前提）两组，两组都有待核的" "${#CP_GROUPS[@]}/$(one "SELECT COUNT(DISTINCT exam_id) FROM questions WHERE course_code = 'pecopy-main' AND answer_state = '待核';")" "2/2"
+check "下一章要核的是第一组" "$(jq -r '.items.nextPending | "\(.examId)/\(.pending)/\(.label != null)"' "$WORK/cl1.json")" \
+  "${CP_GROUPS[0]}/$(one "SELECT COUNT(*) FROM questions WHERE exam_id = '${CP_GROUPS[0]}' AND answer_state = '待核';")/true"
+np() { A "$BASE/admin/subjects/$CP_ID/checklist" | jq -r '.items.nextPending.examId'; }
+exec_sql "UPDATE questions SET retired_at = 'x' WHERE exam_id = '${CP_GROUPS[0]}' AND answer_state = '待核';"
+check "第一组剩下的都停用了 → 换成第二组" "$(np)" "${CP_GROUPS[1]}"
+exec_sql "UPDATE questions SET retired_at = 'x' WHERE exam_id = '${CP_GROUPS[1]}' AND answer_state = '待核';"
+check "都没有要核的 → 空" "$(np)" "null"
+exec_sql "UPDATE questions SET retired_at = NULL WHERE course_code = 'pecopy-main' AND retired_at = 'x';"
 check "两组都待发布" "$(jq -r '.items.unpublishedGroups' "$WORK/cl1.json")" "2"
 check "一键发布 → 200，两组都发了、没有剩下" \
   "$(code -X POST "$BASE/admin/subjects/$CP_ID/publish-all" -H "Authorization: Bearer $ADMIN" -d '{}')/$(jq -r '"\(.published | length)/\(.remaining)"' "$WORK/last.json")" "200/2/0"

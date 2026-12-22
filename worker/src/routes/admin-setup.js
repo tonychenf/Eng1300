@@ -6,6 +6,7 @@ import { examReadiness } from '../lib/paper.js';
 import { auditStmt, audit } from '../lib/audit.js';
 import { lastWriteLanded } from '../lib/write-guard.js';
 import { publishExam } from './admin-bank.js';
+import { nextPendingStmt, shapeNextPending } from './admin-answers.js';
 import { budgetStatus, BUDGET_KEY } from '../lib/ai-budget.js';
 import { beijingMonth } from '../lib/ai.js';
 import { ANSWER_CONFIRMED } from '../lib/pickable.js';
@@ -276,7 +277,7 @@ async function checklistFor(db, subject) {
   };
   if (!course) return { ...base, state: 'not_usable', summary: `${subject.name}：还没有课程`, items: {} };
   const cc = course.course_code;
-  const [groups, pending, unpublished, published, tpl, students] = await db.batch([
+  const [groups, pending, unpublished, published, tpl, students, nextPending] = await db.batch([
     db.prepare('SELECT COUNT(*) AS n FROM exams WHERE course_code = ?').bind(cc),
     db.prepare(`SELECT COUNT(*) AS n FROM questions WHERE course_code = ? AND answer_state <> ? AND retired_at IS NULL`)
       .bind(cc, ANSWER_CONFIRMED),
@@ -293,6 +294,7 @@ async function checklistFor(db, subject) {
         WHERE g.subject_id = ? AND g.status = 'ACTIVE' AND u.role = 'USER' AND u.disabled = 0
           AND (g.expires_at IS NULL OR g.expires_at > datetime('now'))`
     ).bind(subject.subject_id),
+    nextPendingStmt(db, cc),
   ]);
   const n = (r) => Number(r.results[0]?.n || 0);
   const tplTotal = Math.round(Number(tpl.results[0]?.total || 0) * 100) / 100;
@@ -302,6 +304,8 @@ async function checklistFor(db, subject) {
   const items = {
     groups: n(groups),
     pendingAnswers: n(pending),
+    // 「去核答案」直接进这一章的核答案页（以前是带人去章节列表，再点「校对」进的是整章平铺的旧校对页）
+    nextPending: shapeNextPending(nextPending.results[0]),
     unpublishedGroups: n(unpublished),
     publishedQuestions: n(published),
     templateItems: n(tpl),

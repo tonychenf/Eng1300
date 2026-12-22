@@ -166,7 +166,7 @@ bankRouter.get('/exams', async (c) => {
             (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.exam_id) AS question_count,
             (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.exam_id AND q.reviewed = 1) AS reviewed_count,
             (SELECT COUNT(*) FROM questions q WHERE q.exam_id = e.exam_id
-               AND q.answer_state <> '${ANSWER_CONFIRMED}') AS missing_answer_count,
+               AND q.answer_state <> '${ANSWER_CONFIRMED}' AND q.retired_at IS NULL) AS missing_answer_count,
             (SELECT COUNT(*) FROM exam_parsing_notes p WHERE p.exam_id = e.exam_id AND p.resolved = 0) AS open_notes
      FROM exams e JOIN courses co ON co.course_code = e.course_code
      ${where}

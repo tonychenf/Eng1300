@@ -14,6 +14,7 @@ import { loadPackByCourse } from '../lib/subject-pack.js';
 import { chat, costOf, resolveSettings } from '../lib/ai.js';
 import { auditStmt } from '../lib/audit.js';
 import { ANSWER_CONFIRMED } from '../lib/pickable.js';
+import { JUDGE_KINDS } from '../lib/question-items.js';
 
 export const answersRouter = new Hono();
 const bad = (c, status, error, message, extra = {}) => c.json({ error, message, ...extra }, status);
@@ -27,19 +28,74 @@ export function sameAnswer(a, b) {
   return n(a) !== '' && n(a) === n(b);
 }
 
-/** 一道题现在的答案（给人看、拿去和书上比）：单答案题是 answer，多空题拼各空。 */
+/**
+ * 一道题现在的答案（给人看、拿去和书上比）：单答案题是 answer，多空题拼各空，按采分点判的题拼采分点。
+ * 采分点以前没算进来（2026-12-22）：名词解释、简答、论述每一道都显示"还没有答案"、「对」点不了，
+ * 只能一道道手填——判分用的采分点其实都在。
+ */
 function currentAnswer(q, items) {
+  if (q.points) {
+    const pts = q.points.filter(Boolean);
+    return pts.length > 1 ? pts.map((p, i) => `${i + 1}）${p}`).join('；') : pts[0] ?? null;
+  }
   if (q.answer != null && String(q.answer).trim()) return String(q.answer).trim();
   const inputs = items.filter((r) => r.item_kind === 'BLANK' || r.item_kind === 'OPTION').map((r) => r.answer).filter(Boolean);
   return inputs.length ? inputs.join(' / ') : null;
 }
+
+// 几个采分点里哪几个在资料答案里找不到（返回第几个，从 1 数）。采分点是 AI 从资料那一大段里拆、压短了的，
+// 逐字比永远"不一致"——那样每道论述题都要人点一遍。改成看这一点的用字有多少出自资料：汉字按相邻两个字、
+// 英文按词，一半以上对不上就是 AI 自己加的。
+//
+// CPU：免费档一次请求只有 10 毫秒，一章几十道论述、每道上千字。所以资料那一段只把全角字母、标点换掉、不逐字 NFKC
+// （同 import-options.js），每一点够一半或者肯定不够一半就停。造 60 道 × 1500 字 × 5 点，本机 3–4 毫秒。
+const plain = (x) => String(x ?? '').replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+  .toLowerCase();
+export function pointsNotIn(points, ref) {
+  const hay = plain(ref).replace(/\s+/g, '');
+  const out = [];
+  points.forEach((p, i) => {
+    const pieces = plain(p).match(/[a-z0-9]+/g) || [];
+    for (const run of plain(p).replace(/\s+/g, '').match(/\p{Script=Han}+/gu) || []) {
+      if (run.length === 1) pieces.push(run);
+      for (let k = 0; k + 2 <= run.length; k++) pieces.push(run.slice(k, k + 2));
+    }
+    let need = Math.ceil(pieces.length / 2);          // 还要找到几块才够一半
+    let spare = pieces.length - need;                 // 还能找不到几块
+    for (const x of pieces) {
+      if (need <= 0 || spare < 0) break;
+      if (hay.includes(x)) need--; else spare--;
+    }
+    if (need > 0) out.push(i + 1);
+  });
+  return out;
+}
+
+/** 书上（资料、答案页、手写）的答案和现在的对不对得上：对得上回 null，对不上回一句哪里不一样。 */
+function differs(q, cur, ref, where) {
+  if (q.points?.length > 1) {
+    const miss = pointsNotIn(q.points, ref);
+    return miss.length ? `第 ${miss.join('、')} 个采分点在${where}里找不到，看看是不是 AI 自己加的` : null;
+  }
+  return sameAnswer(ref, cur) ? null : '';
+}
+
+/** 这门课里答案还没确认完的第一个内容组（按内容组的排序）：开课引导的「去核答案」、核完一章接着核下一章都用它。 */
+export const nextPendingStmt = (db, courseCode, exceptExamId = '') => db.prepare(
+  `SELECT e.exam_id, e.label, COUNT(*) AS n FROM exams e JOIN questions q ON q.exam_id = e.exam_id
+    WHERE e.course_code = ? AND e.exam_id <> ? AND q.answer_state <> ? AND q.retired_at IS NULL
+    GROUP BY e.exam_id ORDER BY e.order_key, e.exam_id LIMIT 1`
+).bind(courseCode, exceptExamId, ANSWER_CONFIRMED);
+export const shapeNextPending = (row) => (row ? { examId: row.exam_id, label: row.label, pending: Number(row.n) } : null);
 
 async function loadExam(db, examId) {
   const exam = await db.prepare('SELECT exam_id, label, course_code, status FROM exams WHERE exam_id = ?').bind(examId).first();
   if (!exam) return null;
   const { results: qs } = await db.prepare(
     `SELECT q.question_id, q.ord, q.section_type, q.question_type, q.stem, q.options, q.answer, q.answer_explanation,
-            q.answer_state, q.answer_source, q.source_page, q.retired_at,
+            q.answer_state, q.answer_source, q.source_page, q.retired_at, q.status,
+            (SELECT t.grading_strategy FROM subject_question_types t
+              WHERE t.subject_id = q.subject_id AND t.type_code = q.question_type) AS strategy,
             f.confidence, f.stem_problem, f.handwritten, f.book_answer
        FROM questions q LEFT JOIN answer_review_flags f ON f.question_id = q.question_id
       WHERE q.exam_id = ? ORDER BY q.section_id, q.ord, q.question_id`
@@ -49,6 +105,11 @@ async function loadExam(db, examId) {
   ).bind(examId).all();
   const itemsBy = new Map();
   for (const r of items) { if (!itemsBy.has(r.question_id)) itemsBy.set(r.question_id, []); itemsBy.get(r.question_id).push(r); }
+  // 按采分点判的题：points 是各采分点的话（一个都没有就是空数组）；别的题是 null
+  for (const q of qs) {
+    const judges = (itemsBy.get(q.question_id) || []).filter((r) => JUDGE_KINDS.includes(r.item_kind));
+    q.points = judges.length || q.strategy === 'AI_SCORE_POINTS' ? judges.map((r) => String(r.answer ?? '').trim()) : null;
+  }
   return { exam, qs: qs.filter((q) => !q.retired_at), itemsBy };
 }
 
@@ -57,10 +118,14 @@ export function reviewRank(q, cur) {
   const reasons = [];
   if (q.stem_problem) reasons.push({ kind: 'stem', text: `做题时发现的问题：${q.stem_problem}` });
   // book_answer 有两个来处：导入时资料上印着的答案、后来传的原书答案页，都是"原书上的答案"
-  if (q.book_answer && cur && !sameAnswer(q.book_answer, cur)) reasons.push({ kind: 'book', text: `原书上的答案是「${q.book_answer}」，现在的答案是「${cur}」` });
-  if (q.handwritten && cur && !sameAnswer(q.handwritten, cur)) reasons.push({ kind: 'hand', text: `书上手写的是「${q.handwritten}」，AI 答的是「${cur}」` });
+  const book = q.book_answer && cur ? differs(q, cur, q.book_answer, '资料答案') : null;
+  if (book !== null) reasons.push({ kind: 'book', text: book || `原书上的答案是「${q.book_answer}」，现在的答案是「${cur}」` });
+  const hand = q.handwritten && cur ? differs(q, cur, q.handwritten, '书上手写的答案') : null;
+  if (hand !== null) reasons.push({ kind: 'hand', text: hand || `书上手写的是「${q.handwritten}」，AI 答的是「${cur}」` });
   if (q.confidence === '低' || q.confidence === '中') reasons.push({ kind: 'unsure', text: `AI 自己说拿不准（把握：${q.confidence}）` });
-  if (!cur && q.answer_state !== ANSWER_CONFIRMED) reasons.push({ kind: 'missing', text: '还没有答案' });
+  if (!cur && q.answer_state !== ANSWER_CONFIRMED) {
+    reasons.push({ kind: 'missing', text: q.points ? '还没有采分点（这类题交卷后按采分点批改）' : '还没有答案' });
+  }
   const rank = reasons.some((r) => r.kind === 'stem') ? 0
     : reasons.some((r) => r.kind === 'book' || r.kind === 'hand') ? 1
       : reasons.some((r) => r.kind === 'unsure' || r.kind === 'missing') ? 2 : 3;
@@ -73,7 +138,11 @@ function shapeQuestion(q, items, rk) {
     stem: q.stem, options: q.options ? JSON.parse(q.options) : null, answer: currentAnswer(q, items),
     answerKey: answerKey(q, items), explanation: q.answer_explanation, answerState: q.answer_state, answerSource: q.answer_source,
     sourcePage: q.source_page, handwritten: q.handwritten, bookAnswer: q.book_answer, confidence: q.confidence,
-    items: items.map((r) => ({ ord: r.item_ord, kind: r.item_kind, answer: r.answer })), rank: rk.rank, reasons: rk.reasons,
+    items: items.map((r) => ({ ord: r.item_ord, kind: r.item_kind, answer: r.answer })),
+    // 按采分点判的题：逐点给人看、能改；reference 是拆采分点依据的那段（资料答案，没有就是原来的整段参考答案）
+    points: q.points ? items.filter((r) => JUDGE_KINDS.includes(r.item_kind)).map((r) => ({ ord: r.item_ord, answer: r.answer, weight: r.weight })) : null,
+    reference: q.points ? q.book_answer || q.answer || null : null,
+    rank: rk.rank, reasons: rk.reasons,
   };
 }
 
@@ -82,20 +151,32 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
   if (!data) return bad(c, 404, 'not_found', '没有这个内容组');
   const todo = [];
   let confirmed = 0;
+  let bookSame = 0;
   for (const q of data.qs) {
-    if (q.answer_state === ANSWER_CONFIRMED) { confirmed++; continue; }
     const items = data.itemsBy.get(q.question_id) || [];
-    todo.push(shapeQuestion(q, items, reviewRank(q, currentAnswer(q, items))));
+    const cur = currentAnswer(q, items);
+    const rk = reviewRank(q, cur);
+    // 和书上一致 = 有答案、又没有"对不上"这条疑点（不另比一遍：比对是这个接口里最费 CPU 的一步）
+    if (q.book_answer && cur && !rk.reasons.some((r) => r.kind === 'book')) bookSame++;
+    if (q.answer_state === ANSWER_CONFIRMED) { confirmed++; continue; }
+    todo.push(shapeQuestion(q, items, rk));
   }
   todo.sort((a, b) => a.rank - b.rank || a.ord - b.ord);
   const flagged = todo.filter((q) => q.rank < 3);
   const rest = todo.filter((q) => q.rank === 3);
   const book = data.qs.filter((q) => q.book_answer);
-  const bookSame = book.filter((q) => sameAnswer(q.book_answer, currentAnswer(q, data.itemsBy.get(q.question_id) || []))).length;
+  const [notes, next] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT COUNT(*) AS n FROM exam_parsing_notes WHERE exam_id = ? AND resolved = 0').bind(data.exam.exam_id),
+    nextPendingStmt(c.env.DB, data.exam.course_code, data.exam.exam_id),
+  ]);
   return c.json({
     // status：核完之后页面上给「发布」还是说「已发布」（逐题核对的最后一步，2026-12-21）
     exam: { examId: data.exam.exam_id, label: data.exam.label, status: data.exam.status },
     total: data.qs.length, confirmed, flagged, rest,
+    // 这两样这一页处理不了、要去校对页：没勾掉的存疑记录（有一条就发布不了）、标着存疑的题（不随整章发布）
+    openNotes: Number(notes.results[0]?.n || 0),
+    held: data.qs.filter((q) => q.status === '存疑').length,
+    nextExam: shapeNextPending(next.results[0]),
     bookCompare: book.length ? { compared: book.length, same: bookSame, rate: bookSame / book.length } : null,
   });
 });
@@ -202,11 +283,12 @@ answersRouter.post('/exams/:examId/answer-page', async (c) => {
       `INSERT INTO answer_review_flags (question_id, book_answer, book_checked_at) VALUES (?, ?, datetime('now'))
        ON CONFLICT(question_id) DO UPDATE SET book_answer = excluded.book_answer, book_checked_at = excluded.book_checked_at, updated_at = datetime('now')`
     ).bind(q.question_id, ans));
-    if (cur && sameAnswer(ans, cur)) {
+    if (cur && differs(q, cur, ans, '') === null) {
       same++;
-      // 一致的确认（依据 = 原书比对）；已经确认过的不动。题面本身有问题的不替人确认：答案对上了，题面坏不坏还得人看
+      // 一致的确认（依据 = 原书比对）；已经确认过的不动。几个采分点只是"都出自书上"、不是逐字一样，不在这里替人确认
+      // （没有别的疑点就进"其余"，最后一下确认）。题面本身有问题的不替人确认：答案对上了，题面坏不坏还得人看
       if (q.stem_problem && q.answer_state !== ANSWER_CONFIRMED) stemKept.push(no);
-      else if (q.answer_state !== ANSWER_CONFIRMED) {
+      else if (q.answer_state !== ANSWER_CONFIRMED && sameAnswer(ans, cur)) {
         st.push(db.prepare(
           `UPDATE questions SET answer_state = '已确认', answer_reviewed_by = ?, answer_reviewed_at = datetime('now')
             WHERE question_id = ? AND answer_state <> '已确认'`

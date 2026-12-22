@@ -9,6 +9,8 @@ const BASE = process.env.UI_BASE;
 const TEST2 = fs.readFileSync(process.env.UI_TEST2);
 const TPL = JSON.parse(fs.readFileSync(process.env.UI_TPL, 'utf8'));
 const N_TEST2 = Number(process.env.UI_N_TEST2);
+// 样卷文件里标着「待核」的题（翻译题，采分点是拆出来的）
+const N_WAIT = (() => { const d = JSON.parse(TEST2); return d.sections.flatMap((s) => s.questions).filter((q) => (q.answerState ?? d.answerState) === '待核').length; })();
 
 let pass = 0, fail = 0;
 const check = (desc, got, want) => {
@@ -108,6 +110,19 @@ try {
     const done = page.locator('.alert', { hasText: '已入库' });
     check(`${label}｜入库：${N_TEST2} 道题`, await shows(done) ? (await done.innerText()).includes(`${N_TEST2} 道题`) : '没出现', true);
     if (width === 390) check('手机｜上传页没有横向滚动', await noOverflow(page), true);
+
+    // ── 开课引导的「去核答案」直接进这一章的核答案页（2026-12-22；以前去的是章节列表）──
+    await page.goto(`${BASE}/admin/subjects/${sid}/setup`, { waitUntil: 'networkidle' });
+    const goAns = page.locator('[data-testid="setup-answers"]');
+    const label2 = await shows(goAns) ? (await goAns.innerText()).trim() : '没有';
+    if (label2 !== '没有') await goAns.click();
+    await page.waitForURL(/\/answers$/, { timeout: 10000 }).catch(() => {});
+    check(`${label}｜引导里的「去核答案」直接进核答案页`, `${label2}/${/^\/admin\/bank\/[^/]+\/answers$/.test(new URL(page.url()).pathname)}`, '去核答案/true');
+    // 这份样卷的翻译题带着采分点、都是待核：它们没有疑点，不该一道道拦着说"还没有答案"
+    check(`${label}｜待核的 ${N_WAIT} 道翻译题（带采分点）都没有疑点，能一下全部确认`,
+      `${await shows(page.locator('[data-testid="answers-no-flagged"]'))}/${(await page.locator('[data-testid="answers-confirm-publish"]').innerText({ timeout: 3000 }).catch(() => '')).trim()}`,
+      `true/其余 ${N_WAIT} 道全部确认并发布`);
+    if (width === 390) check('手机｜核答案页没有横向滚动', await noOverflow(page), true);
 
     // ── 组卷模板：按样卷生成草稿、填分值、保存 ──
     await page.goto(`${BASE}/admin/subjects/${sid}/template`, { waitUntil: 'networkidle' });

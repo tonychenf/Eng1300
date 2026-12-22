@@ -92,7 +92,13 @@ export default function BankList() {
                   </td>
                   <td data-label="状态"><StatusBadge status={e.status} /></td>
                   <td data-label="">
-                    <Link className="btn ghost sm" to={`/admin/bank/${e.exam_id}`}>校对</Link>
+                    {/* 还有答案没确认的，默认进核答案（一屏一题、只出有疑点的）；整章平铺的校对页留着，改题面、考点用
+                        （用户 2026-12-22：从这里点开的一直是旧校对页，"还是需要一个个点校对"） */}
+                    <span className="row" style={{ gap: 6 }}>
+                      {e.missing_answer_count > 0
+                        ? <Link className="btn sm" to={`/admin/bank/${e.exam_id}/answers`} data-testid="list-answers">核答案</Link> : null}
+                      <Link className="btn ghost sm" to={`/admin/bank/${e.exam_id}`} data-testid="list-bank">校对页</Link>
+                    </span>
                   </td>
                 </tr>
               ))}

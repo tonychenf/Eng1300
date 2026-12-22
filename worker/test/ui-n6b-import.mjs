@@ -120,20 +120,41 @@ try {
       check(`${label}｜  并列出新起的考点名`, /新起了 1 个考点：替身新考点/.test(doneText), true);
     }
     // 这一条是硬约束在界面上的落点：不能让人以为 AI 跑完就能发布了
-    check(`${label}｜明确说要逐题人工确认才能发布`,
-      doneText.includes('逐题人工确认之后才能发布'), true);
-    check(`${label}｜给了去校对的入口`,
-      await page.locator('button', { hasText: '去校对这一章' }).count(), 1);
+    check(`${label}｜明确说答案要确认之后才能发布`,
+      doneText.includes('答案确认之后才能发布'), true);
+    const goAnswers = page.locator('[data-testid="imp-answers"]');
+    check(`${label}｜给了「去核答案」的入口`, (await goAnswers.innerText()).trim(), '去核答案');
     check(`${label}｜结果页不横向滚动`, await noHScroll(page), true);
 
     // 触控目标（CLAUDE.md：44px）
-    const box = await page.locator('button', { hasText: '去校对这一章' }).boundingBox();
+    const box = await goAnswers.boundingBox();
     check(`${label}｜按钮高度够点`, (box?.height ?? 0) >= 44, true);
+
+    // ── 上传之后直接进一屏一题的核答案（2026-12-22）──
+    // 以前进的是整章平铺的校对页（用户："为什么现在我上传上去的资料还是需要一个个点校对呢"）。
+    // 替身出答案时说把握都是高，所以 34 道都没有疑点；名词解释、问答的采分点要算作答案——
+    // 以前它们一律"还没有答案"、「对」点不了，这里就会变成一题一屏地拦着
+    await goAnswers.click();
+    await page.waitForURL((u) => u.pathname === `/admin/bank/${gid}/answers`, { timeout: 15000 }).catch(() => {});
+    check(`${label}｜「去核答案」进的是核答案页`, new URL(page.url()).pathname, `/admin/bank/${gid}/answers`);
+    const noFlag = page.locator('[data-testid="answers-no-flagged"]');
+    await noFlag.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+    check(`${label}｜没有一道要一题一题看的（名词解释、问答的采分点算作答案）`,
+      `${await noFlag.isVisible()}/${await page.locator('[data-testid="answers-card"]').count()}`, 'true/0');
+    // 这份资料带着「原题有误」的记录：没勾掉就发布不了，这里说出来、不给一个点了必失败的「确认并发布」
+    const notes = page.locator('[data-testid="answers-notes"]');
+    check(`${label}｜存疑记录没勾掉：说清要去校对页处理，大按钮只确认、不发布`,
+      `${/解析存疑记录没勾掉/.test(await notes.innerText({ timeout: 3000 }).catch(() => ''))}/${await page.locator('[data-testid="answers-confirm-publish"]').count()}/${(await page.locator('[data-testid="answers-confirm-rest"]').innerText({ timeout: 3000 }).catch(() => '')).trim()}`,
+      'true/0/其余 34 道全部确认');
+    check(`${label}｜核答案页不横向滚动`, await noHScroll(page), true);
 
     // ── 校对页的采分点（2026-10-07）──
     // 上传的名词解释以前只有一整段参考答案、一个采分点都没有，进了卷子 AI 每次都批不了；
     // 现在 AI 拆采分点，校对页要看得见、能加能删能改。断"看得见、点得动、存得上"。
-    await page.locator('button', { hasText: '去校对这一章' }).click();
+    // 旧校对页保留：从核答案页点一下就过去，改题面、考点、采分点、勾存疑、删除都在那里
+    const toBank = page.locator('[data-testid="answers-to-bank"]');
+    check(`${label}｜核答案页上看得见去校对页的入口`, await toBank.isVisible().catch(() => false), true);
+    if (await toBank.count()) await toBank.click(); else await page.goto(`${BASE}/admin/bank/${gid}`);
     await page.waitForURL((u) => u.pathname === `/admin/bank/${gid}`, { timeout: 15000 });
     const termSec = page.locator('.card', { has: page.locator('h2', { hasText: '名词解释' }) }).first();
     const firstTerm = termSec.locator('button.card').first();

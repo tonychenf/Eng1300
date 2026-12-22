@@ -96,6 +96,20 @@ try {
       await page.locator('table.table td[data-label="缺答案"]').count(), rows);
     check(`${label}｜列表确实有行（否则上一条是空断言）`, rows > 0, true);
     check(`${label}｜列表不横向滚动`, await noHScroll(page), true);
+    // 还有答案没确认的章节，默认的按钮是「核答案」；都确认了的只有「校对页」（2026-12-22）
+    const bioRow = page.locator('table.table tbody tr', { hasText: BIO_LABEL });
+    const enRow = page.locator('table.table tbody tr', { hasText: '英语' }).first();
+    const btns = async (row) => (await row.locator('a.btn').allInnerTexts()).map((t) => t.trim()).join(',');
+    check(`${label}｜生化那一章（全是待核）：「核答案」在前、「校对页」留着；英语（都确认了）只有「校对页」`,
+      `${await btns(bioRow)}/${await btns(enRow)}`, '核答案,校对页/校对页');
+    const abox = await bioRow.locator('[data-testid="list-answers"]').boundingBox().catch(() => null);
+    const bbox = await bioRow.locator('[data-testid="list-bank"]').boundingBox().catch(() => null);
+    check(`${label}｜  两个按钮都整个在屏幕里、没有叠在一起`,
+      Boolean(abox && bbox) && abox.x >= 0 && Math.max(abox.x + abox.width, bbox.x + bbox.width) <= width
+        && (abox.x + abox.width <= bbox.x || abox.y + abox.height <= bbox.y), true);
+    await bioRow.locator('[data-testid="list-answers"]').click().catch(() => {});
+    await page.waitForURL((u) => u.pathname.endsWith('/answers'), { timeout: 10000 }).catch(() => {});
+    check(`${label}｜  点「核答案」进的是这一章的核答案页`, new URL(page.url()).pathname, `/admin/bank/${BIO_GROUP}/answers`);
 
     // ── 校对页：待核徽标 + 发布门 ──
     await page.goto(`${BASE}/admin/bank/${BIO_GROUP}`, { waitUntil: 'networkidle' });
