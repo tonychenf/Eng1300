@@ -158,6 +158,7 @@ backfill_sql() {
     subject_question_types.answer_shape) cat <<'SQL'
 UPDATE subject_question_types SET answer_shape = CASE type_code
     WHEN 'single_choice' THEN 'CHOICE_ONE'
+    WHEN 'multi_choice'  THEN 'CHOICE_MANY'
     WHEN 'fill_text'     THEN 'TEXT_SHORT'
     WHEN 'essay'         THEN 'TEXT_LONG'
     WHEN 'term_explain'  THEN 'TEXT_LONG'
@@ -172,6 +173,7 @@ SQL
     subject_question_types.grading_strategy) cat <<'SQL'
 UPDATE subject_question_types SET grading_strategy = CASE type_code
     WHEN 'single_choice' THEN 'EXACT'
+    WHEN 'multi_choice'  THEN 'EXACT'
     WHEN 'fill_text'     THEN 'EXACT'
     WHEN 'essay'         THEN 'AI_DIMENSION'
     WHEN 'term_explain'  THEN 'AI_SCORE_POINTS'

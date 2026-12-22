@@ -1,10 +1,11 @@
 // AI 拆题导入的纯函数（改进阶段 2 第三期）：体检规则逐条、拆题结果校验与跨段并回、读页码、草稿拼题库文件。纯 node。
 // 每条体检规则一个故意做坏的样本；好样本（转写稿原样拆出来的）一条都不该报——不报假警。
 import { checkDraft, pageQuickIssues, optionLetters, blankNumbers, altDiffs } from '../src/lib/import-checks.js';
-import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, normalizeAnswers, pageHeader, splitPrompt,
+import { validateSplit, mergeChunks, chunkPages, assignIds, SPLIT_PAGES_PER_CALL, applyAnswerKey, pageHeader, splitPrompt,
   estimateSplitTokens, SPLIT_TOKENS_PER_CALL, tailOf, SPLIT_TAIL_CHARS, splitPiece, piecePages, textBefore, halvePiece, assembleSplit,
   parseModelJSON, splitFailure, normalizeOptions, resolveQuestionType, SPLIT_MIN_PIECE_CHARS, SPLIT_TIMEOUT_MS,
   stripMarks, readHandwriting } from '../src/lib/import-split.js';
+import { settleChoiceTypes } from '../src/lib/import-choice.js';
 import { QUESTION_START } from '../src/import/doc-text.js';
 import { takePrintedPage, IMPORT_OCR_PROMPT, IMPORT_OCR_PROMPT_ALT } from '../src/lib/import-queue.js';
 import { draftToGroupFile } from '../src/routes/admin-import-jobs.js';
@@ -211,8 +212,8 @@ console.log('== 资料上的答案：拆题读出来、答案表对回题上（2
   check('一样的（大小写不算）不算冲突', secs[0].questions[0].doubt ?? null, null);
 
   const ns = [{ questions: [{ questionType: 'sc', answer: '（b）' }, { questionType: 'sc', answer: 'Ｃ.' }, { questionType: 'sc', answer: 'AB' }, { questionType: 'fill', answer: 'b' }] }];
-  normalizeAnswers(ns, new Set(['sc']));
-  check('选择题答案规整成一个字母；规整不出来的、不是选择题的原样', ns[0].questions.map((q) => q.answer), ['B', 'C', 'AB', 'b']);
+  settleChoiceTypes(ns, [{ code: 'sc', widget: 'choice', answerShape: 'CHOICE_ONE' }]);
+  check('选择题答案规整成字母；不是选择题的原样（这门课没有多选题型，几个字母的也留着、体检会报）', ns[0].questions.map((q) => q.answer), ['B', 'C', 'AB', 'b']);
 
   const types = { single_choice: { widget: 'choice' } };
   const q = { id: 'q1', no: 1, questionType: 'single_choice', stem: 's', options: ['A. a', 'B. b', 'C. c', 'D. d'], pageNo: 1 };

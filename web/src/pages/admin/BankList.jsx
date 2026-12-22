@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { get } from '../../api.js';
 import { Alert, Empty, Loading, PageHead, StatusBadge } from '../../components/ui.jsx';
+import { recall, scrollToItem } from '../../lib/last-seen.js';
 
 const STATUSES = ['', '待校对', '已发布'];
 
@@ -30,6 +31,15 @@ export default function BankList() {
       .then((r) => setExams(r.exams))
       .catch((e) => setError(e.message));
   }, [courseCode, status]);
+
+  // 从一章里退回来：停在刚才那一章，不从第一章重新找（用户 2026-12-22）。只在刚进来时滚一次，换筛选条件不滚
+  const last = recall('chapters');
+  const landed = useRef(false);
+  useEffect(() => {
+    if (!exams || landed.current) return;
+    landed.current = true;
+    if (last && !notice) scrollToItem(`[data-exam="${CSS.escape(last)}"]`);
+  }, [exams]);
 
   return (
     <>
@@ -73,7 +83,7 @@ export default function BankList() {
             </thead>
             <tbody>
               {exams.map((e) => (
-                <tr key={e.exam_id}>
+                <tr key={e.exam_id} data-exam={e.exam_id} className={e.exam_id === last ? 'last-seen' : undefined}>
                   {/* 显示名一律走 label（§6.4.2）：生化的内容组是教材章节，没有年月。
                       拼 "{year} 年 {month} 月" 的话生化会显示成 "0 年 0 月"。 */}
                   <td data-label="内容组">{e.label || e.title}</td>

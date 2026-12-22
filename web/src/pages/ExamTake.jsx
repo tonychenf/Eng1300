@@ -245,7 +245,7 @@ export default function ExamTake() {
                 q={q}
                 compact={Boolean(shared)}
                 value={answers[q.questionId] ?? ''}
-                onChange={(v) => save(q.questionId, v, q.questionType === 'single_choice')}
+                onChange={(v) => save(q.questionId, v, q.inputWidget === 'choice' && !q.many)}
               />
             ))}
           </div>

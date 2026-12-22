@@ -245,7 +245,8 @@ try {
     const restoreBtn = page.locator('button', { hasText: '恢复这道题' });
     check(`${label}｜有恢复按钮`, await restoreBtn.count(), 1);
     await restoreBtn.click();
-    await page.waitForFunction(() => !document.querySelector('[data-retired="1"]'), null, { timeout: 15000 });
+    // 先等列表回来：编辑那一屏上本来就没有这个标记，不等的话断的是还没恢复完的那一刻，紧接着的跳转还会和"回列表"撞上
+    await page.locator('button.card-pad[data-qid]').first().waitFor({ state: 'visible', timeout: 15000 });
     check(`${label}｜恢复后列表上没有停用的题了`, await page.locator('[data-retired="1"]').count(), 0);
 
     // ── 考点：英语那一章的备选只有英语的；选一个保存，真的挂上了（再去掉保存，恢复原样）──

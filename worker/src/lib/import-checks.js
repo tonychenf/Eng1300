@@ -6,9 +6,12 @@
 //
 // 这一版的规则：页码连续、题号连续、选项齐全、题量对得上、段落填空的空号、乱码、字数偏少、第二遍识别不一致。
 // PRD 里的"不成词"要随附一份五万词的词表（Worker 包体积有上限），先不做；做题反查、手写答案比对在出答案那一步（D）。
+import { answerLetters, choiceTypes, isManyShape } from './choice.js';
+
 // 替换符、控制字符、方框（提示词让模型看不清的字写 □）
 const GARBLED = /[�\u0000-\u0008\u000B\u000C\u000E-\u001F□■]/;
 const LETTERS = ['A', 'B', 'C', 'D'];
+const EXTRA = ['E', 'F', 'G', 'H'];
 
 /** 一页识别出的文字当场能查的几条（决定要不要趁图还在再识别一遍）。 */
 export function pageQuickIssues(text, { minChars = 0 } = {}) {
@@ -48,7 +51,7 @@ function median(xs) {
  * 整份草稿的体检。
  * @param draft   { sections: [{ type, title, passage, printedCount, questions: [{ id, no, questionType, stem, options, pageNo }] }] }
  * @param pages   [{ pageNo, printedPage, text, textAlt, status }]（按上传顺序）
- * @param types   { [type_code]: { widget, strategy } }（本学科的题型声明）
+ * @param types   { [type_code]: { widget, strategy, answerShape, name } }（本学科的题型声明）
  * @returns issues [{ id, rule, level: 'red'|'yellow', scope, pageNo?, qid?, sectionIdx?, message }]
  */
 export function checkDraft(draft, pages = [], types = {}) {
@@ -148,23 +151,28 @@ export function checkDraft(draft, pages = [], types = {}) {
         add(`type:${q.id}`, 'type', 'question', `第 ${q.no} 题的题型「${q.questionType}」这门课没有`, { qid: q.id, sectionIdx: si, pageNo: q.pageNo, level: 'red' });
         continue;
       }
+      const many = isManyShape(t);
       if (t.widget === 'choice') {
         const letters = optionLetters(q.options);
-        const lack = LETTERS.filter((x) => !letters.includes(x));
+        // 单选正好四个 A–D；多选四个起、可以更多（A–E 很常见），从 A 起不缺不重就行
+        const want = many ? [...LETTERS, ...EXTRA.slice(0, Math.max(0, letters.length - 4))] : LETTERS;
+        const lack = want.filter((x) => !letters.includes(x));
         const dup = letters.filter((x, i) => x && letters.indexOf(x) !== i);
-        if ((q.options || []).length !== 4 || lack.length || dup.length) {
+        if ((q.options || []).length !== want.length || lack.length || dup.length) {
           add(`options:${q.id}`, 'options', 'question',
             `第 ${q.no} 题的选项不齐（认出 ${(q.options || []).length} 个${lack.length ? `，缺 ${lack.join('、')}` : ''}${dup.length ? `，${[...new Set(dup)].join('、')} 重复` : ''}）`,
             { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
         }
       }
-      // 资料上的答案（拆题时读出来的）：选择题要是选项里的一个字母，不然出答案时用不上它
+      // 资料上的答案（拆题时读出来的）：选择题要是选项里的字母，单选一个、多选两个以上，不然出答案时用不上它
       if (t.widget === 'choice' && q.answer) {
-        const letters = optionLetters(q.options).filter(Boolean);
-        if (!/^[A-Z]$/.test(q.answer) || (letters.length && !letters.includes(q.answer))) {
-          add(`answer:${q.id}`, 'answer', 'question', `第 ${q.no} 题资料上的答案是「${q.answer}」，不是选项里的一个字母（改对它，或者清空交给 AI）`,
-            { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
-        }
+        const letters = answerLetters(q.answer, q.options);
+        const says = `第 ${q.no} 题资料上的答案是「${q.answer}」`;
+        const manyName = choiceTypes(Object.values(types)).many?.name;
+        const wrong = !letters ? `${says}，不是选项里的${many ? '' : '一个'}字母（改对它，或者清空交给 AI）`
+          : !many && letters.length > 1 ? `${says}，有 ${letters.length} 个字母，题型却是「${t.name || '单选'}」：${manyName ? `改成「${manyName}」` : '这门课没有多选题型，去「能力包」页加一个'}，或者把答案改成一个字母`
+            : many && letters.length === 1 && !/不定项/.test(`${s.title} ${s.type} ${q.stem}`) ? `${says}，只有一个字母，题型却是「${t.name || '多选'}」：是不是漏了字母，或者其实是单选` : null;
+        if (wrong) add(`answer:${q.id}`, 'answer', 'question', wrong, { qid: q.id, sectionIdx: si, pageNo: q.pageNo });
       }
       if (!String(q.stem || '').trim() && !(q.options || []).length) {
         add(`stem:${q.id}`, 'stem', 'question', `第 ${q.no} 题题干是空的`, { qid: q.id, sectionIdx: si, pageNo: q.pageNo });

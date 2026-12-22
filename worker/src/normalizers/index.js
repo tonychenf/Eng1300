@@ -5,6 +5,7 @@
 // 这也是 A2 的前提——加学科不该往这儿加代码，只有出现**新的语义等价判断**时才加。
 import { enSpelling } from './en-spelling.js';
 import { choice } from './choice.js';
+import { choiceSet } from './choice-set.js';
 import { trimCase } from './trim-case.js';
 import { cjkWidth } from './cjk-width.js';
 import { chemNomenclature } from './chem-nomenclature.js';
@@ -12,6 +13,7 @@ import { chemNomenclature } from './chem-nomenclature.js';
 export const NORMALIZERS = {
   'en-spelling': enSpelling,
   'choice': choice,
+  'choice-set': choiceSet,
   'trim-case': trimCase,
   'cjk-width': cjkWidth,
   'chem-nomenclature': chemNomenclature,

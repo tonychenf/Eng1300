@@ -142,10 +142,13 @@ echo "== A 不参照：通用题型 =="
 check "不参照建「通用课」→ 201" \
   "$(code -X POST "$BASE/admin/subjects" -H "Authorization: Bearer $ADMIN" -d '{"name":"通用课","code":"gen01"}')" "201"
 GEN_ID=$(jq -r '.subject.subjectId' "$WORK/last.json")
-check "三种通用题型" "$(one "SELECT group_concat(type_code, ',') FROM (SELECT type_code FROM subject_question_types WHERE subject_id = $GEN_ID ORDER BY type_code);")" \
-  "fill_text,short_answer,single_choice"
+check "三种通用题型，加上多项选择（2026-12-22）" "$(one "SELECT group_concat(type_code, ',') FROM (SELECT type_code FROM subject_question_types WHERE subject_id = $GEN_ID ORDER BY type_code);")" \
+  "fill_text,multi_choice,short_answer,single_choice"
+check "多项选择排在单项选择后面，作答形态是多选、按集合比" \
+  "$(one "SELECT (m.sort_order - o.sort_order) || '/' || m.answer_shape || '/' || m.normalizers FROM subject_question_types m JOIN subject_question_types o ON o.subject_id = m.subject_id AND o.type_code = 'single_choice' WHERE m.subject_id = $GEN_ID AND m.type_code = 'multi_choice';")" \
+  '1/CHOICE_MANY/["cjk-width","choice-set"]'
 check "通用题型照抄生化的同码行（判分策略、归一化器一致）" \
-  "$(one "SELECT group_concat(type_code || grading_strategy || normalizers, ',') FROM (SELECT * FROM subject_question_types WHERE subject_id = $GEN_ID ORDER BY type_code);")" \
+  "$(one "SELECT group_concat(type_code || grading_strategy || normalizers, ',') FROM (SELECT * FROM subject_question_types WHERE subject_id = $GEN_ID AND type_code <> 'multi_choice' ORDER BY type_code);")" \
   "$(one "SELECT group_concat(type_code || grading_strategy || normalizers, ',') FROM (SELECT * FROM subject_question_types WHERE subject_id = (SELECT subject_id FROM subjects WHERE code = 'biochem') AND type_code IN ('fill_text','short_answer','single_choice') ORDER BY type_code);")"
 check "简答的批改提示词是按采分点批的那份（不是全局默认的作文版）" \
   "$(one "SELECT (instr(user_template, '{{pointLines}}') > 0) || '/' || (instr(user_template, '学生作文') > 0) FROM subject_ai_prompts WHERE subject_id = $GEN_ID AND feature = 'essay_grade';")" "1/0"

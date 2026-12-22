@@ -99,7 +99,7 @@ try {
     const ctx = await browser.newContext({ viewport: { width, height }, ...(SHOTS ? { deviceScaleFactor: 2 } : {}) });
     const page = await ctx.newPage();
     const errors = [];
-    page.on('pageerror', (e) => errors.push(String(e.message || e)));
+    page.on('pageerror', (e) => { errors.push(String(e.message || e)); console.log(`    （页面报错：${e.message || e}）`); });
     page.on('console', (m) => { if (m.type() === 'error' && /Content Security Policy|Refused to/.test(m.text())) errors.push(m.text().slice(0, 160)); });
     page.on('dialog', (d) => d.accept());
 

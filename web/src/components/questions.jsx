@@ -1,10 +1,8 @@
 import { RichText } from './rich-text.jsx';
+import { answerLetters, letterOf as optionLetter, toggleLetter } from '../../../worker/src/lib/choice.js';
 // 题目渲染。作答页与成绩报告共用，靠 review 开关切换只读与可作答。
 
-export function optionLetter(opt, index) {
-  const m = String(opt).match(/^\s*([A-Z])\s*[.、．)]/);
-  return m ? m[1] : String.fromCharCode(65 + index);
-}
+export { optionLetter };
 
 export function optionText(opt) {
   return String(opt).replace(/^\s*[A-Z]\s*[.、．)]\s*/, '');
@@ -310,49 +308,66 @@ function LongAnswer({ q, value, onChange, review, single }) {
   );
 }
 
-function ChoiceList({ q, value, onChange, review }) {
-  return q.options.map((opt, i) => {
+// 选择题：单选（圆点）、多选（方框，q.many，2026-12-22）。作答存成选项字母，多选按字母排好："ABD"。
+// 判完标出每个正确选项；多选没选到的正确选项另写"漏选"——光看绿色分不清哪个是自己选的。
+const pickedSet = (v) => new Set(answerLetters(v) || []);
+
+export function ChoiceList({ q, value, onChange, review }) {
+  const chosen = pickedSet(value);
+  const right = review ? pickedSet(q.correctAnswer) : null;
+  const list = q.options.map((opt, i) => {
     const letter = optionLetter(opt, i);
-    const picked = value === letter;
+    const picked = chosen.has(letter);
     let cls = 'choice';
     if (review) {
-      if (letter === q.correctAnswer) cls += ' right';
+      if (right.has(letter)) cls += ' right';
       else if (picked) cls += ' wrong';
     } else if (picked) cls += ' picked';
     return (
       <label key={i} className={cls}>
-        <input type="radio" name={q.questionId} checked={picked} disabled={review}
-          onChange={() => onChange(letter)} />
+        <input type={q.many ? 'checkbox' : 'radio'} name={q.questionId} checked={picked} disabled={review}
+          onChange={() => onChange(q.many ? toggleLetter(value, letter) : letter)} />
         <span>
           <span className="key">{letter}.</span>{' '}
           <RichText text={optionText(opt)} assets={q.assets} />
+          {review && q.many && right.has(letter) && !picked ? <span className="tiny missed-opt"> 漏选</span> : null}
         </span>
       </label>
     );
   });
+  return q.many && !review ? <><ManyHint />{list}</> : list;
 }
+
+const ManyHint = () => (
+  <p className="tiny muted many-hint">多选题：把正确选项全部选上，多选、少选、错选都不得分</p>
+);
 
 // 选项库已在部分开头列过，这里只给一排字母
 function LetterRow({ q, value, onChange, review }) {
+  const chosen = pickedSet(value);
+  const right = review ? pickedSet(q.correctAnswer) : null;
   return (
+    <>
+    {q.many && !review ? <ManyHint /> : null}
     <div className="wordbank">
       {q.options.map((opt, i) => {
         const letter = optionLetter(opt, i);
-        const picked = value === letter;
+        const picked = chosen.has(letter);
         let style;
         if (review) {
-          if (letter === q.correctAnswer) style = { borderColor: 'var(--ok)', background: 'var(--ok-tint)', color: 'var(--ok)' };
+          if (right.has(letter)) style = { borderColor: 'var(--ok)', background: 'var(--ok-tint)', color: 'var(--ok)' };
           else if (picked) style = { borderColor: 'var(--danger)', background: 'var(--danger-tint)', color: 'var(--danger)' };
         }
         return (
           <button key={i} type="button" disabled={review} style={style}
             className={picked && !review ? 'picked' : undefined}
-            onClick={() => onChange(picked ? '' : letter)}>
+            onClick={() => onChange(q.many ? toggleLetter(value, letter) : picked ? '' : letter)}>
             {letter}
           </button>
         );
       })}
     </div>
+    </>
   );
 }
 

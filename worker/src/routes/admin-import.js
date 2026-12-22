@@ -22,6 +22,7 @@ import { resolveSettings } from '../lib/ai.js';
 import { purposeForMedia, purposeMeta } from '../lib/ai-purposes.js';
 import { generateAnswers, targetItems } from '../lib/ai-answer.js';
 import { loadPack } from '../lib/subject-pack.js';
+import { isManyShape } from '../lib/choice.js';
 
 export const importRouter = new Hono();
 
@@ -366,6 +367,7 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
     questionType: r.question_type,
     typeName: typeOf(r.question_type)?.name || null,
     wantPoints: typeOf(r.question_type)?.gradingStrategy === 'AI_SCORE_POINTS',
+    many: isManyShape(typeOf(r.question_type)),
     stem: r.stem,
     options: (() => { try { return r.options ? JSON.parse(r.options) : null; } catch { return null; } })(),
     items: itemsBy.get(r.question_id) || [],

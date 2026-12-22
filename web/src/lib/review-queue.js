@@ -72,11 +72,8 @@ export const openIds = (it) => it.issues.filter((i) => !i.resolved && i.rule !==
 /** 这一屏已经点掉的（撤销、重新标成要看时撤这些）。 */
 export const resolvedIds = (it) => it.issues.filter((i) => i.resolved && i.rule !== 'type').map((i) => i.id);
 
-/** 选项的字母：「A. …」「(B) …」「C、…」取标号，认不出标号的按位置（第 1 个是 A）。 */
-export function optionLetter(o, k) {
-  const m = String(o ?? '').trim().match(/^[（(]?([A-Ha-h])(?![A-Za-z])/);
-  return m ? m[1].toUpperCase() : 'ABCDEFGH'[k] || '?';
-}
+/** 选项的字母：学员端、判分、核对页同一套认法。 */
+export { letterOf as optionLetter } from '../../../worker/src/lib/choice.js';
 
 /**
  * 每道题在原文里是哪几行：从这道题开头那一行，到同一页下一道（按位置）题开头的前一行；后面没有题的到页尾、最多 12 行。

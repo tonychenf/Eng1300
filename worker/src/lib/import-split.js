@@ -27,6 +27,8 @@ import { kindName, QUESTION_START } from '../import/doc-text.js';
 import { fillOptionsFromSource, handFromSource } from './import-options.js';
 import { stripMarks, readHandwriting } from './import-hand.js';
 import { essayFromSource } from './import-essay.js';
+import { answerLetters, choiceTypes, isManyShape, saysMany, saysOne } from './choice.js';
+import { addDoubt, settleChoiceTypes } from './import-choice.js';
 
 export { stripMarks, readHandwriting };
 import { optionLetters } from './import-checks.js';
@@ -117,7 +119,10 @@ export function pageHeader(p) {
 }
 
 export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tail = null }) {
-  const typeList = types.map((t) => `${t.code}（${t.name}${t.widget === 'choice' ? '，有 A–D 选项' : ''}）`).join('；');
+  const { many } = choiceTypes(types);
+  const about = (t) => (t.widget !== 'choice' ? '' : isManyShape(t) ? '，有选项，正确答案有两个或更多'
+    : many ? '，有 A–D 选项，正确答案只有一个' : '，有 A–D 选项');
+  const typeList = types.map((t) => `${t.code}（${t.name}${about(t)}）`).join('；');
   const pagesText = chunk.map((p) => `【${pageHeader(p)}】\n${p.text}`).join('\n\n');
   const hasSheet = chunk.some((p) => p.source?.kind === 'xlsx');
   return [
@@ -134,7 +139,9 @@ export function splitPrompt({ subjectName, types, sectionTypes, chunk, prev, tai
       + '原文几个选项挤在同一行（「A. 甲  B. 乙  C. 丙  D. 丁」）也要拆开，不要因为省字省掉选项；不是选择题 options 写 null。',
     '- 阅读、段落填空的原文写进 passage；书上写了本部分题数（如"(1×25)"）就写进 printedCount，没写就 null。',
     '- 资料里印着这道题的答案就照抄进 answer：题后的「答案：B」「【答案】B」、表格里的答案列、题干括号里已经填好的选项都算'
-      + '（题干里把填好的答案去掉、留空括号）；选择题只写字母，填空题几个空的答案按顺序用「；」隔开；没有写 null。',
+      + `（题干里把填好的答案去掉、留空括号）；选择题只写字母${many ? '（多选题几个字母连着写，如 ABD）' : ''}，`
+      + '填空题几个空的答案按顺序用「；」隔开；没有写 null。',
+    many ? `- 大题名称、题目旁边写着「多选」「多项选择」「不定项」的，或者资料上给的答案是几个字母的，题型写 ${many.code}；别的选择题都是单选。` : '',
     '- 资料里有这道题的解析、讲解就照抄进 explanation，没有写 null。答案和解析都不要混进题干。',
     '- 名词解释写成「1. 术语：解释」「1. 术语」下一行接解释的，术语写进 stem，解释照抄进 answer。',
     '- 名词解释、简答、论述这类题，题目后面紧跟着、到下一题开始之前的整段文字就是资料给的参考答案（前面没写「答」「答案」也是），'
@@ -191,8 +198,13 @@ export function resolveQuestionType(raw, hasOptions, types) {
   if (k) {
     const exact = types.filter((t) => typeKey(t.code) === k || typeKey(t.name) === k);
     if (exact.length === 1) return { code: exact[0].code };
+    // "多选题""单选"这种简称；只写"选择题"的先按单选（答案是几个字母、大题名写着多选的，settleChoiceTypes 再改过来）
+    const { one, many } = choiceTypes(types);
+    if (many && saysMany(k)) return { code: many.code };
+    if (one && saysOne(k)) return { code: one.code };
     const near = types.filter((t) => { const n = typeKey(t.name); return n && (n.includes(k) || k.includes(n)); });
     if (near.length === 1) return { code: near[0].code };
+    if (one && near.length > 1 && near.every((t) => t.widget === 'choice')) return { code: one.code };
   }
   const choice = types.find((t) => t.widget === 'choice');
   const prose = types.find((t) => t.strategy === 'AI_SCORE_POINTS') || types.find((t) => t.widget !== 'choice');
@@ -371,12 +383,13 @@ function sectionMatches(s, name) {
   if (!want) return false;
   return [s.title, s.type].some((x) => { const n = secName(x); return n && (n.includes(want) || want.includes(n)); });
 }
-// 两个答案算不算一样（宽一点：空白、全半角、大小写、分隔符不算）
+// 两个答案算不算一样（宽一点：空白、全半角、大小写、分隔符不算；多选题的几个选项字母不分先后）
 export const looseSame = (a, b) => {
+  const [la, lb] = [a, b].map((x) => (/^[^a-z]*$/.test(String(x ?? '')) ? answerLetters(x) : null));
+  if (la && lb) return la.join('') === lb.join('');
   const n = (x) => String(x ?? '').normalize('NFKC').toLowerCase().replace(/[\s/;；,，、|。.]+/g, '');
   return n(a) !== '' && n(a) === n(b);
 };
-const addDoubt = (q, text) => { q.doubt = q.doubt ? `${q.doubt}；${text}` : text; };
 
 /**
  * 资料的答案表按题号对回题上。返回对不上的条目（由核对页列出来、人看过点"没问题"）。
@@ -421,10 +434,15 @@ export function applyAnswerKey(sections, entries, { docOf = () => null } = {}) {
  * 没划掉的有两个以上又不一样（handwrittenUnclear）：不采用，记疑点。
  * 入库后和别的资料答案一样：出答案时以它为准、照样「待核」，AI 做出来不一样的进核答案。
  */
-export function adoptHandAnswers(sections) {
+export function adoptHandAnswers(sections, manyCode = null) {
   for (const s of sections) {
     for (const q of s.questions) {
       if (!q.handwrittenAnswer) continue;
+      // 多选题在几处各写了一个字母（A、B、D 分开写）：几个都算数，合起来就是答案
+      if (q.handwrittenUnclear && manyCode && q.questionType === manyCode) {
+        const letters = answerLetters(q.handwrittenAnswer);
+        if (letters) { q.handwrittenAnswer = letters.join(''); q.handwrittenUnclear = false; }
+      }
       if (q.handwrittenUnclear) {
         addDoubt(q, `书上手写了${q.handwrittenAnswer.split(' / ').map((x) => `「${x}」`).join('和')}，都没划掉，看不出哪个算数（没当资料答案用）`);
       } else if (!q.answer) {
@@ -433,17 +451,6 @@ export function adoptHandAnswers(sections) {
       } else if (!looseSame(q.answer, q.handwrittenAnswer)) {
         addDoubt(q, `资料上印的答案是「${q.answer}」，书上手写（没划掉）的是「${q.handwrittenAnswer}」，不一样（先按印的）`);
       }
-    }
-  }
-}
-
-/** 选择题的资料答案规整成字母（"（B）""b.""Ｂ" → "B"）；规整不出来的原样留着，由体检报出来。 */
-export function normalizeAnswers(sections, choiceCodes) {
-  for (const s of sections) {
-    for (const q of s.questions) {
-      if (!q.answer || !choiceCodes.has(q.questionType)) continue;
-      const t = q.answer.normalize('NFKC').toUpperCase().replace(/[\s()（）.．、。:：【】\[\]]/g, '');
-      if (/^[A-Z]$/.test(t)) q.answer = t;
     }
   }
 }
@@ -626,10 +633,12 @@ export function assembleSplit(results, pages, types) {
   // 书上手写的按原文那几处读（拆题的模型常只抄一处、把「（划掉）」丢掉）
   handFromSource(sections, pages);
   const answerKeyUnmatched = applyAnswerKey(sections, results.flatMap((r) => r.answerKey || []), { docOf: (n) => docOfPage.get(n) ?? null });
+  settleChoiceTypes(sections, types);
   // 印的答案（题后的、答案表里的）都对回去之后，再用手写的（没划掉的）补没有答案的题
-  adoptHandAnswers(sections);
-  normalizeAnswers(sections, new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code)));
+  adoptHandAnswers(sections, choiceTypes(types).many?.code);
   // 模型丢了的选项从原文抄回来（lib/import-options.js）
   fillOptionsFromSource(sections, pages, types);
+  // 选项补齐了、手写的答案也用上了，再定一遍（答案 ABE 的 E 可能刚从原文抄回来）
+  settleChoiceTypes(sections, types);
   return { sections, answerKeyUnmatched };
 }

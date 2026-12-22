@@ -9,6 +9,7 @@
 // 把前 4 个填进去、后 2 个留空，比整道留空危险得多——前者看起来像"已经录过了"。
 import { chatJSON, mapLimit } from './ai.js';
 import { INPUT_KINDS } from './question-items.js';
+import { answerLetters, lettersOf, severalLetters } from './choice.js';
 
 // 与错题分析同一个上限（study.js）。单次 3-4 秒 × 34 道，串行就是两分钟起，
 // 而并发开太大会把供应商的速率限制打爆。
@@ -43,7 +44,8 @@ export function shapeOf(question) {
   if (targets.length) return { kind: 'POINTS', count: targets.length };
   // 题型按采分点判、题上还没有采分点：条数让 AI 按题的分量定，拆出来的落库成新的采分点（newItems）
   if (question.wantPoints) return { kind: 'POINTS', count: 0, min: POINTS_MIN, max: POINTS_MAX };
-  if (question.options && question.options.length) return { kind: 'CHOICE', count: 1 };
+  // 多选题（2026-12-22）：要全部正确选项。many 由调用方按题型声明的作答形态给
+  if (question.options && question.options.length) return question.many ? { kind: 'CHOICES' } : { kind: 'CHOICE', count: 1 };
   // 既没有单元也没有选项：一句话的简答，要一个整体答案
   return { kind: 'TEXT', count: 1 };
 }
@@ -86,24 +88,28 @@ export function shapeFlags(data) {
 // 由人去判断，不让模型自己改掉资料。
 const MATERIAL_RULE = {
   CHOICE: () => 'choice 写资料的那个字母',
+  CHOICES: () => 'choices 写资料的那几个字母，一个不多、一个不少',
   BLANKS: (shape) => `按题干里空的先后，把资料答案分到 ${shape.count} 个空里，不要改字`,
   POINTS: () => '采分点只从资料答案里拆，不要另加资料里没有的内容',
   TEXT: () => 'answer 照抄资料答案',
 };
 function materialLines(question, shape) {
   if (!question.materialAnswer) return '';
+  // 单选题、资料答案却是几个字母：两样必有一样不对，"照资料写"没法照。不提它，由核答案那一页点出来让人改题型
+  if (shape.kind === 'CHOICE' && severalLetters(question.materialAnswer, question.options)) return '';
   const rule = (MATERIAL_RULE[shape.kind] || MATERIAL_RULE.TEXT)(shape);
   return `\n资料上给的答案是：「${question.materialAnswer}」。以资料答案为准：${rule}。` +
     '你认为资料答案错了，答案仍按资料写，在 stemProblem 里说明哪里不对。' +
     (question.materialExplanation ? `\n资料上的解析：「${question.materialExplanation}」（explanation 照它的意思写）。` : '');
 }
 
-/** 资料答案对得上这道题的某个选项字母就返回那个字母，对不上返回 null（交给 AI 自己做）。 */
+/**
+ * 资料答案对得上这道题的选项就返回字母（单选一个，多选按字母排好的一串 "ABD"），对不上返回 null（交给 AI 自己做）。
+ * 单选题的资料答案有几个字母：这里不挑一个，交给 AI 先答、由核答案那一页点出来"更像多选题"。
+ */
 export function materialChoice(question) {
-  const t = String(question.materialAnswer ?? '').normalize('NFKC').toUpperCase().replace(/[\s()（）.．、。:：]/g, '');
-  if (!/^[A-Z]$/.test(t)) return null;
-  const labels = (question.options || []).map((o) => String(o).trim().slice(0, 1).toUpperCase());
-  return !labels.length || labels.includes(t) ? t : null;
+  const letters = answerLetters(question.materialAnswer, question.options);
+  return letters && (question.many || letters.length === 1) ? letters.join('') : null;
 }
 
 function askFor(question, shape, kpNames = []) {
@@ -115,6 +121,11 @@ function askFor(question, shape, kpNames = []) {
     case 'CHOICE':
       return `下面是一道单项选择题，请给出正确选项。\n题干：${stem}\n选项：\n${opts}\n\n` +
         `只输出 JSON：{"choice":"A","explanation":"…"${KP}}，choice 必须是上面选项里出现过的那个字母。`
+        + tail;
+    case 'CHOICES':
+      return `下面是一道多项选择题，正确选项有两个或更多，请把正确选项全部选出来，不要漏选、不要多选。\n题干：${stem}\n选项：\n${opts}\n\n` +
+        // 示例里不写真字母：模型照抄示例的话，["A","C"] 就是一个形状完全合法的错答案
+        `只输出 JSON：{"choices":["…","…"],"explanation":"…"${KP}}，choices 是全部正确选项的字母，只能用上面选项里出现过的。`
         + tail;
     case 'BLANKS':
       return `下面是一道填空题，题干里的 ＿ 表示要填的空，共 ${shape.count} 个。\n` +
@@ -183,9 +194,16 @@ export function shapeAnswer(data, question, shape) {
     const v = String(data?.choice ?? '').trim().toUpperCase();
     if (!/^[A-Z]$/.test(v)) bad(`要一个选项字母，收到 ${JSON.stringify(data?.choice)}`);
     // 必须是这道题真有的选项。回一个 E 而题目只有 A-D，是明确的错答，不是"也许对"。
-    const labels = (question.options || []).map((o) => String(o).trim().slice(0, 1).toUpperCase());
+    const labels = lettersOf(question.options);
     if (labels.length && !labels.includes(v)) bad(`回了 ${v}，而这道题的选项是 ${labels.join('/')}`);
     return { answer: v, items: null, explanation: shapeExplanation(data), knowledgePoints: shapeKnowledgePoints(data) };
+  }
+  if (shape.kind === 'CHOICES') {
+    // 数组是要的写法；写成一串 "ABD" 的也认（意思明白）
+    const raw = Array.isArray(data?.choices) ? data.choices.join('、') : typeof data?.choices === 'string' ? data.choices : null;
+    const letters = raw === null ? null : answerLetters(raw, question.options);
+    if (!letters) bad(`要几个选项字母（选项是 ${lettersOf(question.options).join('/')}），收到 ${JSON.stringify(data?.choices ?? null).slice(0, 80)}`);
+    return { answer: letters.join(''), items: null, explanation: shapeExplanation(data), knowledgePoints: shapeKnowledgePoints(data) };
   }
   if (shape.kind === 'BLANKS') {
     const arr = data?.blanks;
@@ -217,6 +235,10 @@ export function shapeAnswer(data, question, shape) {
   return { answer: v, items: null, explanation: shapeExplanation(data), knowledgePoints: shapeKnowledgePoints(data) };
 }
 
+const isChoice = (shape) => shape.kind === 'CHOICE' || shape.kind === 'CHOICES';
+/** 资料答案能原样落库的（选择题的字母、一句话的简答）；要按空、按采分点拆的回 null。 */
+const materialAsIs = (q, shape) => (isChoice(shape) ? materialChoice(q) : shape.kind === 'TEXT' ? q.materialAnswer || null : null);
+
 /**
  * 逐题生成候选答案。
  * 返回 { generated, failures }，**不抛错**：题面已经在库里了，
@@ -244,12 +266,16 @@ export async function generateAnswers(env, { questions, subjectId, prompt, purpo
       });
       const shaped = shapeAnswer(data, q, shape);
       const flags = shapeFlags(data);
-      // 资料答案能原样用的（选择题的字母、一句话的简答）不信模型的转述：直接用资料的。
+      // 资料答案能原样用的不信模型的转述：直接用资料的。
       // 模型选的和资料不一样又没说为什么，把两个都写进"做题时发现的问题"，让人看
       let fromMaterial = false;
-      const mat = shape.kind === 'CHOICE' ? materialChoice(q) : shape.kind === 'TEXT' ? q.materialAnswer || null : null;
+      const mat = materialAsIs(q, shape);
+      // 多选题只选出一个：答案照收（"不定项"就可能只有一个），排到前面让人看
+      if (shape.kind === 'CHOICES' && !mat && shaped.answer.length === 1 && !flags.stemProblem) {
+        flags.stemProblem = `这是多选题，AI 只选出了一个（${shaped.answer}），看看是不是漏选、或者其实是单选题`;
+      }
       if (mat) {
-        if (shape.kind === 'CHOICE' && shaped.answer !== mat && !flags.stemProblem) {
+        if (isChoice(shape) && shaped.answer !== mat && !flags.stemProblem) {
           flags.stemProblem = `AI 做这道题选的是 ${shaped.answer}，资料答案是 ${mat}，请确认资料答案对不对`;
         }
         shaped.answer = mat;
@@ -260,7 +286,7 @@ export async function generateAnswers(env, { questions, subjectId, prompt, purpo
       generated.push({ questionId: q.questionId, shape: shape.kind, ...shaped, flags, fromMaterial });
     } catch (e) {
       // AI 没出来，但资料上的答案能原样用（选择题字母、简答）：答案照样落库（待核），只是没有 AI 写的解析和考点
-      const mat = shape.kind === 'CHOICE' ? materialChoice(q) : shape.kind === 'TEXT' ? q.materialAnswer || null : null;
+      const mat = materialAsIs(q, shape);
       if (mat) {
         withoutExplanation.push({ questionId: q.questionId, ord: q.ord });
         withoutKnowledgePoints.push({ questionId: q.questionId, ord: q.ord });

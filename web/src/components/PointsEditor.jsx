@@ -3,7 +3,7 @@ import { Alert } from './ui.jsx';
 // 采分点编辑，校对页和核答案页共用（2026-12-22 从校对页挪出来：核答案页以前只会改 answer，
 // 名词解释、简答、论述的采分点在那一页看不到也改不了）。
 
-export const JUDGE_KINDS = ['SCORE_POINT', 'STEP'];
+export { JUDGE_KINDS } from '../../../worker/src/lib/item-kinds.js';
 
 // 采分点编辑（2026-10-07）。名词解释、问答交卷后由 AI 逐点判"答到没有"，按权重算分。
 // 上传进来的章节，采分点是 AI 拆的，拆多拆少都要能改；老的上传章节只有一整段参考答案、一个采分点都没有，

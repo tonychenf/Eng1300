@@ -456,7 +456,18 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
 }
 
 .opt-row { display: flex; gap: 8px; align-items: center; }
-.opt-row .input { flex: 1; }
+.opt-row .input { flex: 1; min-width: 0; }
+/* 校对页：点字母选答案（单选是圆的，多选是方的） */
+.opt-letter {
+  flex: none; width: var(--tap); height: var(--tap); border: 2px solid var(--line); border-radius: 50%;
+  background: var(--card, #fff); color: var(--ink-2); font: inherit; font-weight: 700; cursor: pointer;
+}
+.opt-letter.many { border-radius: 8px; }
+.opt-letter.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+/* 列表里上次看到的那一项（2026-12-22）：滚到它那里，再标出来，不然不知道停在哪一条 */
+.last-seen { box-shadow: 0 0 0 2px var(--primary); }
+tr.last-seen { box-shadow: none; background: var(--primary-tint); }
 
 .tag {
   display: inline-flex; align-items: center; gap: 6px;
@@ -517,6 +528,20 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
   .sticky-actions {
     position: static; margin: 20px 0 0; padding: 0;
     background: none; border: none; backdrop-filter: none;
+  }
+}
+
+/* 校对页底下那一排：「确认校对无误，下一题」占大头。电脑上也贴在底下——表单比一屏长 */
+.review-actions { flex-wrap: wrap; }
+.review-actions .btn { flex: none; }
+.review-actions .btn.review-done { flex: 1 1 200px; }
+/* 手机上放不下三个：「取消」收起来，上面的「返回列表」一样用（改过没存的会先问） */
+@media (max-width: 639px) { .review-actions .review-cancel { display: none; } }
+.review-error { flex: 1 1 100%; }
+@media (min-width: 1024px) {
+  .sticky-actions.review-actions {
+    position: sticky; margin: 16px -20px -20px; padding: 12px 20px;
+    background: rgba(255, 255, 255, .94); backdrop-filter: blur(8px); border-top: 1px solid var(--line);
   }
 }
 
@@ -802,6 +827,8 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
 /* 报告页的对错底色 */
 .choice.right { border-color: var(--ok); background: var(--ok-tint); }
 .choice.wrong { border-color: var(--danger); background: var(--danger-tint); }
+.missed-opt { color: var(--ok); font-weight: 600; }
+.many-hint { margin: 0 0 8px; }
 
 /* 选项多而短（段落填空的词库）时排成网格：手机 2 列、平板 3 列、PC 4 列（P1-X2） */
 .choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; }
@@ -972,6 +999,13 @@ h1, h2, h3 { margin: 0; line-height: 1.35; }
 button.answer-opt { display: block; width: 100%; text-align: left; font: inherit; color: inherit; background: var(--card, #fff); cursor: pointer; min-height: var(--tap); }
 button.answer-opt:hover:not(:disabled) { border-color: var(--primary); }
 button.answer-opt:disabled { cursor: default; opacity: .7; }
+/* 多选题（2026-12-22）：选项前面带方框，一眼看出能选几个 */
+button.answer-opt.many { display: flex; gap: 10px; align-items: flex-start; }
+.opt-box {
+  flex: none; width: 22px; height: 22px; border: 2px solid var(--line); border-radius: 5px;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 14px; line-height: 1;
+}
+.answer-opt.picked .opt-box { background: var(--primary); border-color: var(--primary); color: #fff; }
 .queue-more { gap: 8px; flex-wrap: wrap; }
 .src-hl { background: #fff3b0; color: inherit; padding: 0 2px; border-radius: 2px; }
 .queue-keys { display: none; }
@@ -986,7 +1020,8 @@ button.answer-opt:disabled { cursor: default; opacity: .7; }
 .answer-opt { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .answer-opt.picked { border-color: var(--primary); background: var(--primary-tint); font-weight: 600; }
 .answer-actions { display: flex; gap: 10px; }
-.answer-actions .btn { flex: 1; min-height: 56px; font-size: 18px; }
+.answer-actions .btn { flex: 1; min-height: 56px; font-size: 18px; min-width: 0; white-space: normal; line-height: 1.25; }
+.answer-actions .answer-skip { flex: 0 0 auto; min-width: 72px; white-space: nowrap; padding: 0 14px; font-size: 16px; }
 /* 逐题核对、核答案的大按钮：卡片长过一屏时贴在屏幕底下，不用往下翻就按得到（2026-12-21，一键校对） */
 .answer-actions.sticky {
   position: sticky; bottom: 0; z-index: 20;
