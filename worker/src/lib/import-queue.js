@@ -138,10 +138,11 @@ async function recognizePage(env, page, settings, minChars) {
 /** 本学科的题型声明（拆题提示、体检、入库都要）。 */
 export async function subjectTypes(db, subjectId) {
   const { results } = await db.prepare(
-    `SELECT type_code, name, input_widget, grading_strategy FROM subject_question_types
+    `SELECT type_code, name, input_widget, answer_shape, grading_strategy FROM subject_question_types
       WHERE subject_id = ? ORDER BY sort_order, type_code`
   ).bind(subjectId).all();
-  return results.map((t) => ({ code: t.type_code, name: t.name, widget: t.input_widget, strategy: t.grading_strategy }));
+  return results.map((t) => ({ code: t.type_code, name: t.name, widget: t.input_widget, answerShape: t.answer_shape,
+    strategy: t.grading_strategy }));
 }
 
 async function sectionTypesOf(db, subjectId) {

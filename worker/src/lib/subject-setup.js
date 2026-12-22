@@ -17,10 +17,27 @@ function bad(code, message, status = 400) {
   return err;
 }
 
-// 不参照别的课时给的三种通用题型（拍板 1），定义**照抄生化的同码行**，不另写一套：
+// 不参照别的课时给的三种通用题型（拍板 1；多项选择另由 withMultiChoice 补），定义**照抄生化的同码行**，不另写一套：
 // 英语和生化的 fill_text 归一化器不同，统一抄生化那份。
 const GENERIC_TYPE_SOURCE = 'biochem';
 const GENERIC_TYPES = ['single_choice', 'fill_text', 'short_answer'];
+
+/**
+ * 有单选、没有多选的，补一个多选（2026-12-22）：照单选那一行抄，只换题型码、名称、作答形态和归一化器，排在单选后面。
+ * 已有学科由迁移 0026 补；这里管以后新开的——参照的学科可能没有多选（自考英语没加）。
+ */
+export function withMultiChoice(typeRows) {
+  const one = typeRows.find((r) => r.input_widget === 'choice' && r.answer_shape === 'CHOICE_ONE');
+  if (!one || typeRows.some((r) => r.answer_shape === 'CHOICE_MANY' || r.type_code === 'multi_choice')) return typeRows;
+  const at = Number(one.sort_order) || 0;
+  return typeRows.flatMap((r) => {
+    const row = r !== one && Number(r.sort_order) > at ? { ...r, sort_order: Number(r.sort_order) + 1 } : r;
+    return r !== one ? [row] : [r, {
+      ...one, type_code: 'multi_choice', name: '多项选择', answer_shape: 'CHOICE_MANY',
+      normalizers: '["cjk-width","choice-set"]', sort_order: at + 1,
+    }];
+  });
+}
 
 // 不参照时的通用评价标准。按采分点判的题用 0.6 的门槛（PRD 第 12 节决定 6）。
 function genericRubric(totalScore) {
@@ -127,6 +144,7 @@ export async function createSubjectWithCourse(db, { name, code, copyFrom, totalS
     promptRows = p.results.map((x) => ({ feature: x.feature, system_prompt: swap(x.system_prompt), user_template: swap(x.user_template) }));
     settingRows = [];
   }
+  typeRows = withMultiChoice(typeRows);
   // 按采分点判的题要有自己的门槛（读的时候缺了抛错）。参照的学科是旧库、还没补这一项时补上。
   const hasPointTypes = typeRows.some((r) => r.grading_strategy === 'AI_SCORE_POINTS');
   if (hasPointTypes && rubric.mastery && rubric.mastery.pointCorrectThreshold === undefined) {

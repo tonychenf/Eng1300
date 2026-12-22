@@ -9,7 +9,7 @@ import { Alert, Loading, PageHead } from '../../components/ui.jsx';
 // 否则加一个学科还是要改代码——只是从改 grade.js 变成了手写 SQL，
 // 而手写 SQL 改判分标准出错了不会有任何地方报错。
 const WIDGETS = [
-  { value: 'choice', label: '选项（单选）' },
+  { value: 'choice', label: '选项（单选 / 多选，看作答形态）' },
   { value: 'text', label: '单行文本' },
   { value: 'textarea', label: '多行文本' },
 ];

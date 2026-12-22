@@ -1,17 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, get, patch, post } from '../../api.js';
 import { Alert, Loading, StatusBadge } from '../../components/ui.jsx';
 import { formatBeijing } from '../../lib/time.js';
+import { recall, remember, scrollToItem } from '../../lib/last-seen.js';
 import { JUDGE_KINDS, PointsEditor, pointsPatch } from '../../components/PointsEditor.jsx';
+import { answerLetters, isManyShape, letterOf, lettersOf, toggleLetter } from '../../../../worker/src/lib/choice.js';
+import { answerPlace, planTypeChange } from '../../../../worker/src/lib/type-change.js';
+
+// 校对页：/admin/bank/:examId 是整章的列表，?q=题目编号 是改那一道题（2026-12-22，三样都是用户当天提的）：
+//   回到列表停在刚才那道题的位置（"他总是从第一项开始，我需要他从我刚才校对的那个位置开始"），离开这一章再进来也一样；
+//   「✓ 确认校对无误，下一题」一个按钮：答案已确认、题目已发布、标记已校对，存好，进下一道还没弄完的；
+//   题型不对的在这里改，答案栏跟着题型换（搬答案的规则和服务端是同一段代码，worker/src/lib/type-change.js）。
+//   从核答案页点「去校对页改这道题」过来的（&from=answers），弄完回到核答案接着核。
+
+/** 这道题弄完了：答案确认了、也发布了（或者停用了）。「下一题」只往没弄完的走。 */
+const settled = (q) => Boolean(q.retired_at) || (q.answer_state === '已确认' && q.status === '已发布');
 
 export default function BankReview() {
   const { examId } = useParams();
   const navigate = useNavigate();
+  const [sp, setSp] = useSearchParams();
+  const selected = sp.get('q');
+  const fromAnswers = sp.get('from') === 'answers';
   const [data, setData] = useState(null);
   // 考点库只有这一章所属学科的（学科由服务端按这一章的课程认定）
   const [kpLib, setKpLib] = useState({ subject: null, items: [] });
-  const [selected, setSelected] = useState(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -34,6 +48,51 @@ export default function BankReview() {
     [data]
   );
   const current = selected ? allQuestions.find((q) => q.question_id === selected) : null;
+  const at = current ? allQuestions.indexOf(current) : -1;
+
+  // 上次看的是哪道题：打开一道就记下来，回到列表滚到它那里、标出来
+  const [last, setLast] = useState(() => recall(`bank.${examId}`));
+  useEffect(() => { remember('chapters', examId); }, [examId]);
+  // 滚到哪里由这一页自己定。不关掉的话，"后退"回列表时浏览器会再滚回当初点开的那道，把下面定好的位置盖掉
+  useEffect(() => {
+    const was = window.history.scrollRestoration;
+    window.history.scrollRestoration = 'manual';
+    return () => { window.history.scrollRestoration = was; };
+  }, []);
+  useEffect(() => {
+    if (!current) return;
+    remember(`bank.${examId}`, current.question_id);
+    setLast(current.question_id);
+  }, [current?.question_id]);
+  const toTop = useRef(false);   // 整章都弄完了：回列表时停在最上面，看得见那句话
+  const listShown = Boolean(data) && !current;
+  useEffect(() => {
+    if (!listShown) return;
+    if (toTop.current) { toTop.current = false; window.scrollTo(0, 0); return; }
+    if (last) scrollToItem(`[data-qid="${CSS.escape(last)}"]`);
+  }, [listShown]);
+
+  // 从列表打开的，回列表就是浏览器的"后退"；换下一题是替换当前这条，后退一次就回到列表，不用一道道退
+  const opened = useRef(false);
+  const open = (qid) => { opened.current = true; setNotice(''); setSp({ q: qid }); };
+  const go = (qid) => { setNotice(''); setSp({ q: qid, ...(fromAnswers ? { from: 'answers' } : {}) }, { replace: true }); };
+  function close() {
+    if (fromAnswers) { navigate(`/admin/bank/${examId}/answers`); return; }
+    if (opened.current) { opened.current = false; navigate(-1); } else setSp({}, { replace: true });
+  }
+  // 存好了。next：接着去下一道还没弄完的（这一道后面的先来，再绕回开头）；都弄完了就回列表说一声
+  async function saved(next) {
+    let fresh;
+    try { fresh = await load(); } catch (e) { setError(`存上了，但页面没刷新出来（${e.message}），刷新一下再接着`); close(); return; }
+    if (!next || fromAnswers) { close(); return; }
+    const list = fresh.sections.flatMap((s) => s.questions);
+    const i = list.findIndex((q) => q.question_id === current.question_id);
+    const todo = [...list.slice(i + 1), ...list.slice(0, Math.max(0, i))].find((q) => !settled(q));
+    if (todo) { go(todo.question_id); return; }
+    toTop.current = true;
+    setNotice(`这一章的题都校对完了。${fresh.exam.status === '已发布' ? '' : '最后点下面的「发布整卷」，学员就能做整章的卷子了。'}`);
+    close();
+  }
   const openNotes = data ? data.parsingNotes.filter((n) => !n.resolved).length : 0;
 
   async function toggleNote(note) {
@@ -151,10 +210,15 @@ export default function BankReview() {
         <QuestionEditor
           key={current.question_id}
           question={current}
+          types={data.types || []}
+          place={{ n: at + 1, total: allQuestions.length, left: allQuestions.filter((q) => !settled(q)).length }}
+          fromAnswers={fromAnswers}
+          onPrev={at > 0 ? () => go(allQuestions[at - 1].question_id) : null}
+          onNext={at < allQuestions.length - 1 ? () => go(allQuestions[at + 1].question_id) : null}
           tagLibrary={kpLib.items}
           tagSubject={kpLib.subject}
-          onClose={() => setSelected(null)}
-          onSaved={async () => { await load(); setSelected(null); }}
+          onClose={close}
+          onSaved={saved}
         />
       ) : (
         <>
@@ -181,15 +245,17 @@ export default function BankReview() {
                 {s.questions.map((q) => (
                   <button
                     key={q.question_id}
-                    onClick={() => setSelected(q.question_id)}
-                    className="card card-pad"
+                    onClick={() => open(q.question_id)}
+                    className={`card card-pad${q.question_id === last ? ' last-seen' : ''}`}
+                    data-qid={q.question_id}
                     data-retired={q.retired_at ? '1' : undefined}
                     style={{ display: 'block', width: '100%', textAlign: 'left', cursor: 'pointer', border: '1px solid var(--line)',
                       opacity: q.retired_at ? 0.6 : 1 }}
                   >
                     <div className="spread" style={{ marginBottom: 4 }}>
-                      <strong className="small">第 {q.ord} 题</strong>
+                      <strong className="small">第 {q.ord} 题 <span className="tiny faint">{q.typeName}</span></strong>
                       <span className="row" style={{ gap: 6 }}>
+                        {q.question_id === last ? <span className="badge info" data-testid="last-seen">刚才看到这里</span> : null}
                         {q.reviewed ? <span className="badge ok">已校对</span> : null}
                         {q.answer_state && q.answer_state !== '已确认'
                           ? <span className="badge warn">{q.answer_state}</span> : null}
@@ -244,38 +310,88 @@ function answerSummary(q) {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text;
 }
 
-function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) {
-  const [form, setForm] = useState({
+/** 答案那几栏（参考答案 / 逐空 / 采分点）从得分单元来。items 传接口那种形状的。 */
+const answerFields = (answer, items) => ({
+  answer: answer || '',
+  // 逐空作答的单元（填空的空、多选的选项）
+  items: items.filter((it) => !JUDGE_KINDS.includes(it.kind)).map((it) => ({
+    ord: it.ord,
+    kind: it.kind,
+    strategy: it.strategy,
+    groupKey: it.groupKey,
+    params: it.params || {},
+    answer: it.answer ?? '',
+    altAnswers: (it.altAnswers || []).join('、'),
+  })),
+  // 采分点（名词解释、问答……整段作答、AI 逐点判）。新加的没有序号（ord: null），保存时由服务端编号
+  points: items.filter((it) => JUDGE_KINDS.includes(it.kind)).map((it) => ({
+    ord: it.ord, answer: it.answer ?? '', weight: String(it.weight ?? 1),
+  })),
+  removedPoints: [],
+});
+
+function QuestionEditor({ question, types, place, fromAnswers, tagLibrary, tagSubject, onPrev, onNext, onClose, onSaved }) {
+  const start = useRef(null);
+  if (!start.current) start.current = {
+    questionType: question.question_type,
     stem: question.stem || '',
     options: question.options || [],
-    answer: question.answer || '',
     answerExplanation: question.answer_explanation || '',
     status: question.status,
     answerState: question.answer_state || '已确认',
     answerSource: question.answer_source || 'OFFICIAL',
     reviewed: Boolean(question.reviewed),
     knowledgePoints: question.knowledgePoints,
-    // 逐空作答的单元（填空的空、多选的选项）
-    items: (question.items || []).filter((it) => !JUDGE_KINDS.includes(it.kind)).map((it) => ({
-      ord: it.ord,
-      kind: it.kind,
-      strategy: it.strategy,
-      groupKey: it.groupKey,
-      params: it.params || {},
-      answer: it.answer ?? '',
-      altAnswers: (it.altAnswers || []).join('、'),
-    })),
-    // 采分点（名词解释、问答……整段作答、AI 逐点判）。新加的没有序号（ord: null），保存时由服务端编号
-    points: (question.items || []).filter((it) => JUDGE_KINDS.includes(it.kind)).map((it) => ({
-      ord: it.ord, answer: it.answer ?? '', weight: String(it.weight ?? 1),
-    })),
-    removedPoints: [],
-  });
-  const [busy, setBusy] = useState(false);
+    ...answerFields(question.answer, question.items || []),
+  };
+  const [form, setForm] = useState(start.current);
+  const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const top = useRef(null);
+  // 打开一道题从它的开头看起：列表滚到第 30 题点开，页面以前停在这道题的半腰
+  useEffect(() => { top.current?.scrollIntoView({ block: 'start' }); }, []);
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const section = question.section;
+  const type = types.find((t) => t.code === form.questionType);
+  // 改成了别的题型、答案换了地方：换成什么样（null = 答案还在老地方）。和服务端保存时算的是同一个函数
+  const planOf = (code, stem) => (code === question.question_type ? null : planTypeChange({
+    question: { ...question, stem },
+    items: (question.items || []).map((it) => ({ item_ord: it.ord, item_kind: it.kind, answer: it.answer })),
+    from: types.find((t) => t.code === question.question_type) || null, to: types.find((t) => t.code === code),
+  }));
+  const planned = (plan) => answerFields(plan.answer, plan.rows.map((r) => ({ ord: r.item_ord, kind: r.item_kind, answer: r.answer, weight: r.weight })));
+  function changeType(code) {
+    setForm((f) => {
+      const was = planOf(f.questionType, f.stem);
+      const plan = planOf(code, f.stem);
+      if (!was && !plan) return { ...f, questionType: code };          // 单选 ↔ 多选：答案栏不动
+      if (!plan) return { ...f, questionType: code, ...answerFields(question.answer, question.items || []) };
+      const has = Boolean(plan.answer) || plan.rows.some((r) => r.answer);
+      return {
+        ...f, questionType: code, ...planned(plan),
+        // 答案搬过来的、或者清空了的，不能还当它是确认过的
+        answerState: has ? '待核' : '缺答案', status: f.status === '已发布' ? '草稿' : f.status,
+      };
+    });
+  }
+  // 改成填空之后又改题干，空的个数跟着题干变：已经填的按第几空留着
+  function changeStem(stem) {
+    setForm((f) => {
+      const plan = planOf(f.questionType, stem);
+      if (plan?.place !== 'blanks' || plan.rows.length === f.items.length) return { ...f, stem };
+      return { ...f, stem, items: planned(plan).items.map((it) => ({ ...it, ...f.items.find((x) => x.ord === it.ord) })) };
+    });
+  }
+  const moved = planOf(form.questionType, form.stem);
+  const where = type ? answerPlace(type) : question.pointsType ? 'points' : null;
+  const showOptions = where === 'choice' || (form.options.length > 0 && !moved?.dropOptions);
+  const letters = lettersOf(form.options);
+  const many = isManyShape(type);
+  const picked = answerLetters(form.answer) || [];
+  // 还没存的改动：离开这道题之前问一句（「取消」就是不要了，不问）
+  const dirty = JSON.stringify(form) !== JSON.stringify(start.current);
+  const leave = (fn) => () => { if (!dirty || window.confirm('这道题改了还没存，不要了？')) fn(); };
 
   // 单题停用 / 恢复（CR-H4）。导入过的题库文件不许改：内容错了就停用旧题，
   // 再用新的内容组编号上传改好的文件。恢复后是草稿，要在下面把状态改成已发布才对学员可见。
@@ -284,28 +400,30 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
       `停用第 ${question.ord} 题？\n停用后学员组卷和练习都抽不到它，错题本里也不再显示；` +
       '作答记录和成绩报告保留。可以恢复，恢复后是草稿，要重新发布。');
     if (!sure) return;
-    setBusy(true); setError('');
+    setBusy('retire'); setError('');
     try {
       await post(`/admin/bank/questions/${question.question_id}/retire`);
       await onSaved();
-    } catch (e) { setError(e.message); setBusy(false); }
+    } catch (e) { setError(e.message); setBusy(''); }
   }
   async function restore() {
-    setBusy(true); setError('');
+    setBusy('restore'); setError('');
     try {
       await post(`/admin/bank/questions/${question.question_id}/restore`);
       await onSaved();
-    } catch (e) { setError(e.message); setBusy(false); }
+    } catch (e) { setError(e.message); setBusy(''); }
   }
 
-  async function save() {
-    setBusy(true); setError('');
+  // done：「确认校对无误，下一题」——答案状态、题目状态、已校对不用一个个点，跟着这一下存（用户 2026-12-22）
+  async function save(done) {
+    setBusy(done ? 'done' : 'save'); setError('');
     try {
-      const { points, removedPoints, ...rest } = form;
+      const { points, removedPoints, questionType, ...rest } = { ...form, ...(done ? { answerState: '已确认', status: '已发布', reviewed: true } : {}) };
       const pts = pointsPatch(points, removedPoints);
       await patch(`/admin/bank/questions/${question.question_id}`, {
         ...rest,
-        options: form.options.length ? form.options : null,
+        ...(questionType === question.question_type ? {} : { questionType }),
+        options: showOptions && form.options.length ? form.options : null,
         ...pts,
         items: [
           ...form.items.map((it) => ({
@@ -316,15 +434,16 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
           ...pts.items,
         ],
       });
-      await onSaved();
+      await onSaved(done);
+      setBusy('');
     } catch (e) {
       setError(e.message);
-      setBusy(false);
+      setBusy('');
     }
   }
 
   return (
-    <div className="review-split">
+    <div className="review-split" ref={top} style={{ scrollMarginTop: 12 }} data-testid="bank-editor" data-qid={question.question_id}>
       {/* 左栏：原文对照。PC 上吸顶常驻，移动端折叠到上方 */}
       <div className="card card-pad review-source">
         <div className="spread" style={{ marginBottom: 8 }}>
@@ -342,34 +461,66 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
       {/* 右栏：编辑表单 */}
       <div className="card card-pad">
         <div className="spread" style={{ marginBottom: 12 }}>
-          <h2 style={{ fontSize: 15 }}>第 {question.ord} 题</h2>
-          <button className="btn ghost sm" onClick={onClose}>返回列表</button>
+          <h2 style={{ fontSize: 15 }}>第 {question.ord} 题 <span className="tiny faint" data-testid="bank-place">{place.n} / {place.total}{place.left ? ` · 还剩 ${place.left} 道没弄完` : ''}</span></h2>
+          <span className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+            <button className="btn ghost sm" onClick={leave(onClose)}>{fromAnswers ? '回去接着核' : '返回列表'}</button>
+            {fromAnswers ? null : (
+              <>
+                <button className="btn ghost sm" onClick={onPrev ? leave(onPrev) : undefined} disabled={!onPrev || Boolean(busy)} data-testid="bank-prev">上一题</button>
+                <button className="btn ghost sm" onClick={onNext ? leave(onNext) : undefined} disabled={!onNext || Boolean(busy)} data-testid="bank-next">下一题</button>
+              </>
+            )}
+          </span>
         </div>
 
-        {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
+        <div className="field">
+          <label htmlFor="questionType">题型</label>
+          <select id="questionType" className="input" value={form.questionType} onChange={(e) => changeType(e.target.value)}>
+            {type ? null : <option value={form.questionType}>{question.typeName}（这门课没有这个题型）</option>}
+            {types.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}
+          </select>
+          {moved ? (
+            <p className="tiny faint" style={{ marginTop: 4 }} data-testid="type-moved">
+              {{ choice: '改成选择题：补上选项，再点字母选出答案。', points: '改成按采分点判的题：原来的答案文字搬成了采分点，核对一下。',
+                whole: '改成整段作答的题：原来的答案合成了一段参考答案。', blanks: `改成逐空填的题：题干里有 ${moved.rows.length} 个空（按下划线数），把每一空的答案填上。` }[moved.place]}
+              {' '}存了才算数；改回原来的题型，答案也回到原来的样子。
+            </p>
+          ) : null}
+        </div>
 
         <div className="field">
           <label htmlFor="stem">题干</label>
           <textarea id="stem" className="textarea" value={form.stem}
-            onChange={(e) => set('stem', e.target.value)} />
+            onChange={(e) => changeStem(e.target.value)} />
         </div>
 
-        {form.options.length > 0 ? (
+        {showOptions ? (
           <div className="field">
-            <label>选项</label>
+            <label>选项{where === 'choice' ? (many ? '（点字母选答案，能选几个）' : '（点字母选答案）') : ''}</label>
             <div className="stack">
-              {form.options.map((opt, i) => (
-                <div className="opt-row" key={i}>
-                  <span className="small muted" style={{ width: 18 }}>{'ABCD'[i] || i + 1}</span>
-                  <input className="input" value={opt}
-                    onChange={(e) => {
-                      const next = [...form.options];
-                      next[i] = e.target.value;
-                      set('options', next);
-                    }} />
-                </div>
-              ))}
+              {form.options.map((opt, i) => {
+                const L = letters[i];
+                const on = where === 'choice' && picked.includes(L);
+                return (
+                  <div className="opt-row" key={i}>
+                    {where === 'choice' ? (
+                      <button type="button" className={`opt-letter${on ? ' on' : ''}${many ? ' many' : ''}`} aria-pressed={on} data-testid="bank-opt" data-letter={L}
+                        title={on ? '是答案' : '点一下选成答案'} onClick={() => set('answer', many ? toggleLetter(form.answer, L) : L)}>{L}</button>
+                    ) : <span className="small muted" style={{ width: 18 }}>{L}</span>}
+                    <input className="input" value={opt} aria-label={`选项 ${L}`}
+                      onChange={(e) => {
+                        const next = [...form.options];
+                        next[i] = e.target.value;
+                        set('options', next);
+                      }} />
+                    <button type="button" className="btn ghost sm" aria-label={`删掉选项 ${L}`} data-testid="bank-opt-del"
+                      onClick={() => set('options', form.options.filter((_, k) => k !== i))}>删</button>
+                  </div>
+                );
+              })}
             </div>
+            <button type="button" className="btn ghost sm" style={{ marginTop: 8 }} data-testid="bank-opt-add"
+              onClick={() => set('options', [...form.options, `${letterOf('', form.options.length)}. `])}>加一个选项</button>
           </div>
         ) : null}
 
@@ -413,7 +564,17 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
               ))}
             </div>
           </div>
-        ) : question.pointsType || form.points.length ? null : (
+        ) : where === 'points' || form.points.length ? null : where === 'choice' ? (
+          <div className="field">
+            <label>参考答案</label>
+            <div className="answer-big" data-testid="bank-answer">{form.answer || '（还没选）'}</div>
+            {form.answer && !answerLetters(form.answer, form.options) ? (
+              <p className="tiny" style={{ color: 'var(--danger)', marginTop: 4 }}>「{form.answer}」不是上面选项里的字母，点字母重新选</p>
+            ) : !many && picked.length > 1 ? (
+              <p className="tiny" style={{ color: 'var(--danger)', marginTop: 4 }}>单选题只能有一个答案：把上面的题型改成多选，或者重新点一个</p>
+            ) : null}
+          </div>
+        ) : (
           <div className="field">
             <label htmlFor="answer">参考答案</label>
             <textarea id="answer" className="textarea" style={{ minHeight: 60 }} value={form.answer}
@@ -421,8 +582,8 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
           </div>
         )}
 
-        {question.pointsType || form.points.length ? (
-          <PointsEditor points={form.points} legacyAnswer={question.answer}
+        {where === 'points' || form.points.length ? (
+          <PointsEditor points={form.points} legacyAnswer={moved ? null : question.answer}
             onChange={(next) => set('points', next)}
             onRemove={(i) => setForm((f) => ({
               ...f,
@@ -513,7 +674,7 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
                 这道题 {formatBeijing(question.retired_at)} 由 {question.retired_by || '—'} 停用：学员组卷和练习抽不到它，
                 错题本里也不显示。
               </p>
-              <button className="btn" onClick={restore} disabled={busy}>恢复这道题</button>
+              <button className="btn" onClick={restore} disabled={Boolean(busy)}>恢复这道题</button>
               <p className="tiny faint">恢复后是草稿，要把上面的题目状态改成「已发布」才对学员可见。</p>
             </>
           ) : (
@@ -522,14 +683,23 @@ function QuestionEditor({ question, tagLibrary, tagSubject, onClose, onSaved }) 
                 题的内容错了：在这里停用，再用新的内容组编号上传改好的文件（导入过的文件不能再改）。
                 停用后学员组卷和练习都抽不到它，错题本里也不再显示；作答记录保留。可以恢复。
               </p>
-              <button className="btn danger" onClick={retire} disabled={busy}>停用这道题</button>
+              <button className="btn danger" onClick={retire} disabled={Boolean(busy)}>停用这道题</button>
             </>
           )}
         </div>
 
-        <div className="sticky-actions">
-          <button className="btn" onClick={save} disabled={busy}>{busy ? '保存中…' : '保存'}</button>
-          <button className="btn ghost" onClick={onClose} disabled={busy}>取消</button>
+        {/* 一个按钮做完上面那几下（用户 2026-12-22 在截图上圈的：答案状态、题目状态、标记为已校对）。贴在屏幕底下，
+            不用翻到表单最后；存不上的原因也写在按钮旁边——表单很长，写在最上面在手机上看不见 */}
+        <p className="tiny faint" style={{ margin: '12px 0 0' }}>
+          「确认校对无误」一下做完：答案状态改成已确认、题目状态改成已发布、标记已校对，存好{fromAnswers ? '回去接着核' : '进下一道没弄完的'}。
+        </p>
+        <div className="sticky-actions review-actions">
+          {error ? <div className="review-error" data-testid="bank-error"><Alert>{error}</Alert></div> : null}
+          <button className="btn review-done" data-testid="bank-done" onClick={() => save(true)} disabled={Boolean(busy) || Boolean(question.retired_at)}
+            title={question.retired_at ? '这道题停用了，先恢复' : ''}>
+            {busy === 'done' ? '正在存…' : fromAnswers ? '✓ 确认校对无误，接着核' : '✓ 确认校对无误，下一题'}</button>
+          <button className="btn ghost" onClick={() => save(false)} disabled={Boolean(busy)}>{busy === 'save' ? '保存中…' : '保存'}</button>
+          <button className="btn ghost review-cancel" onClick={onClose} disabled={Boolean(busy)}>取消</button>
         </div>
       </div>
     </div>

@@ -5,7 +5,10 @@ import { Alert, Loading, PageHead } from '../../components/ui.jsx';
 import { formatBeijing } from '../../lib/time.js';
 import { assessFile, prepareUpload } from '../../lib/photo-qc.js';
 import { generateAllAnswers } from '../../lib/ai-answers.js';
-import { buildQueue, keysAfter, openIds, optionLetter, pickPending, progressOf, resolvedIds, sourceLines } from '../../lib/review-queue.js';
+import { ChoicePick, useChoicePick } from '../../components/ChoicePick.jsx';
+import { buildQueue, keysAfter, openIds, pickPending, progressOf, resolvedIds, sourceLines } from '../../lib/review-queue.js';
+import { isManyShape } from '../../../../worker/src/lib/choice.js';
+import { settleChoiceTypes } from '../../../../worker/src/lib/import-choice.js';
 
 // AI 拆题导入（改进阶段 2 第三期，PRD 7.1）。三个页面：
 //   /admin/import/new        选学科、传照片（当场质检：拍坏的不让传）、预估确认、开始
@@ -455,7 +458,7 @@ function SplitProgress({ split, failed }) {
 //   按页看：以前那种一页一页的（整页"这页没问题"、勾选几道一起删、原文整页对照）。
 // 入库之后接着出答案，出完自动进第 2 步「核答案」（AnswerReview）。
 function Review(props) {
-  const { data, jobId, act, setMsg, onCommitted, goAnswers, setPageIdx, setOnlyIssues } = props;
+  const { data, jobId, busy, act, setMsg, onCommitted, goAnswers, setPageIdx, setOnlyIssues } = props;
   const { issues, draft } = data;
   const [mode, setMode] = useState('queue');
   // 删题只是打标记（用户 2026-12-20：入库时统一删，之前随时能撤销）
@@ -504,7 +507,34 @@ function Review(props) {
       setMsg(`${done}；生成答案这一步没成功（${e.message}）。题已经在题库里了，可以去核答案、或在校对页逐题填答案。`);
     }
   }
-  const shared = { marked, resolve, markQ, optionIssues, fillOptions, retakePage, commit };
+  // 加多选题型之前拆好的草稿：大题名写着多选、资料答案有几个字母的，都还按单选放着。一下改过来（和拆题时是同一套认法）
+  const manyIssues = useMemo(() => {
+    const copy = structuredClone(draft.sections);
+    settleChoiceTypes(copy, data.types);
+    const now = new Map(draft.sections.flatMap((s) => s.questions.map((q) => [q.id, q.questionType])));
+    return copy.flatMap((s) => s.questions).filter((q) => !marked.has(q.id) && now.get(q.id) !== q.questionType).length;
+  }, [data]);
+  async function settleChoices() {
+    const r = await act('改题型', () => postIdempotent(`/admin/import/jobs/${jobId}/settle-choices`));
+    if (r) setMsg(`${r.changed} 道选择题的题型改好了（单选 / 多选）`);
+  }
+  const headFixes = (
+    <>
+      {optionIssues ? (
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
+          <span className="small">{optionIssues} 道选择题的选项不齐</span>
+          <button className="btn sm" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
+        </div>
+      ) : null}
+      {manyIssues ? (
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="settle-choices-row">
+          <span className="small">{manyIssues} 道选择题的题型和资料对不上（写着多选、或者答案有几个字母）</span>
+          <button className="btn sm" data-testid="settle-choices" disabled={Boolean(busy)} onClick={settleChoices}>都按资料改题型</button>
+        </div>
+      ) : null}
+    </>
+  );
+  const shared = { marked, resolve, markQ, headFixes, retakePage, commit };
   const toPages = (pageNo) => {
     if (pageNo != null) {
       setOnlyIssues(false);
@@ -524,7 +554,7 @@ function itemName(it) {
   return '整份资料的这一处';
 }
 
-function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ, optionIssues, fillOptions, retakePage, commit, toPages }) {
+function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ, headFixes, retakePage, commit, toPages }) {
   const { draft, types, pages } = data;
   const queue = useMemo(() => buildQueue(data), [data]);
   const byKey = useMemo(() => new Map(queue.map((it) => [it.key, it])), [queue]);
@@ -587,17 +617,20 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
     setNav(next);
   }
   // 点选项字母：资料答案就是它（和现在的一样就是"没问题"），到下一题
-  async function choose(it, letter) {
+  // （多选题是选好的几个字母；单选 / 多选认错了的，换成的题型一起存）
+  async function choose(it, letters, newType) {
     const prev = it.q.answer ?? null;
-    if (String(prev || '').trim().toUpperCase() === letter) return ok(it);
+    if (!newType && String(prev || '').trim().toUpperCase() === letters) return ok(it);
     const next = keysAfter(queue, it.key);
     const path = `/admin/import/jobs/${jobId}/questions/${it.q.id}`;
-    if (!(await act('改答案', () => patch(path, { answer: letter })))) return;
+    const undoBody = { answer: prev, ...(newType ? { questionType: it.q.questionType } : {}) };
+    if (!(await act('改答案', () => patch(path, { answer: letters || null, ...(newType ? { questionType: newType } : {}) })))) return;
     const fresh = latestItem(it.key);
     const ids = fresh ? openIds(fresh) : [];
     if (ids.length && !(await resolve(ids))) return;
-    handled(it, `${itemName(it)}：资料答案改成 ${letter}`, async () => {
-      if (!(await act('撤销', () => patch(path, { answer: prev })))) return null;
+    const typeName = newType && types.find((t) => t.code === newType)?.name;
+    handled(it, `${itemName(it)}：${typeName ? `改成「${typeName}」，` : ''}资料答案${letters ? `是 ${letters}` : '清空了，入库后交给 AI 出'}`, async () => {
+      if (!(await act('撤销', () => patch(path, undoBody)))) return null;
       return ids.length ? resolve(ids, false) : true;
     });
     setNav(next);
@@ -643,11 +676,18 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
 
   const choice = cur?.kind === 'q' && !cur.markedGone && (cur.q.options || []).length > 0
     && types.find((t) => t.code === cur.q.questionType)?.widget === 'choice';
-  const letters = choice ? cur.q.options.map((o, k) => optionLetter(o, k)) : [];
+  const pick = useChoicePick({
+    id: choice ? `${cur.key}|${cur.q.questionType}|${cur.q.answer}` : '', options: choice ? cur.q.options : null,
+    answer: choice ? cur.q.answer : null, many: choice && isManyShape(types.find((t) => t.code === cur.q.questionType)), types,
+  });
+  // 大按钮：多选题选的几个字母（或者题型）和现在存的不一样，按下去就是"资料答案是它"；一样的就是"没问题"
+  const mine = choice && (pick.many || pick.newType)
+    && (pick.newType || pick.sel !== String(cur.q.answer || '').trim().toUpperCase());
+  const mainRun = () => (mine ? choose(cur, pick.sel, pick.newType) : ok(cur));
 
   // 键盘（电脑上）：Enter 没问题、A–H 选答案、← 上一题。在输入框里打字时不管
   const keys = useRef(null);
-  keys.current = { cur, busy, editing, ok, choose, back, letters };
+  keys.current = { cur, busy, editing, mainRun, choose, back, pick, choice };
   useEffect(() => {
     const onKey = (e) => {
       const k = keys.current;
@@ -655,12 +695,15 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
       const tag = e.target?.tagName;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || e.target?.isContentEditable) return;
       if (e.key === 'Enter') {
-        if (['BUTTON', 'A', 'SUMMARY', 'LABEL'].includes(tag)) return;   // 焦点在按钮上：让按钮自己响应
-        e.preventDefault(); k.ok(k.cur);
+        // 焦点在按钮上：让按钮自己响应；多选题刚点过的选项除外（选好了按 Enter 就是要确认）
+        if (['BUTTON', 'A', 'SUMMARY', 'LABEL'].includes(tag) && !(k.choice && k.pick.many && e.target?.dataset?.letter)) return;
+        e.preventDefault(); k.mainRun();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault(); k.back();
-      } else if (/^[a-h]$/i.test(e.key) && k.letters.includes(e.key.toUpperCase())) {
-        e.preventDefault(); k.choose(k.cur, e.key.toUpperCase());
+      } else if (/^[a-h]$/i.test(e.key) && k.choice && k.pick.letters.includes(e.key.toUpperCase())) {
+        e.preventDefault();
+        const L = e.key.toUpperCase();
+        if (k.pick.many) k.pick.toggle(L); else k.choose(k.cur, L, k.pick.newType);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -683,19 +726,14 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
           <button className="btn ghost sm" onClick={() => toPages(curPage?.pageNo)} data-testid="review-mode-pages">按页看</button>
         </div>
         <div className="queue-bar" aria-hidden="true"><span style={{ width: `${total ? Math.round((done / total) * 100) : 100}%` }} /></div>
-        {optionIssues ? (
-          <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
-            <span className="small">{optionIssues} 道选择题的选项不齐</span>
-            <button className="btn sm" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
-          </div>
-        ) : null}
+        {headFixes}
         {marked.size ? (
           <div className="row small" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="review-marked-total">
             <span>已标记删除 {marked.size} 道，入库时删掉</span>
             <button className="btn ghost sm" disabled={Boolean(busy)} onClick={() => markQ([...marked], false)} data-testid="review-undelete-all">全部撤销</button>
           </div>
         ) : null}
-        <p className="tiny muted queue-keys" style={{ margin: '6px 0 0' }}>键盘：Enter 没问题 · 字母键选答案 · ← 上一题</p>
+        <p className="tiny muted queue-keys" style={{ margin: '6px 0 0' }}>键盘：Enter 没问题 · 字母键选答案（多选题是选上 / 取消） · ← 上一题</p>
       </div>
 
       {undo ? (
@@ -740,16 +778,11 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
               <div className="queue-stem" data-testid="queue-stem">{cur.q.stem || '（题干是空的）'}</div>
               {choice ? (
                 <>
-                  <div className="tiny muted">{cur.q.answer ? `资料答案：${cur.q.answer}。点一个选项 = 资料答案就是它，自动下一题` : '资料上没有答案：点一个选项当资料答案；不知道就点「没问题」，入库后交给 AI 出'}</div>
-                  <div className="stack" style={{ gap: 6 }}>
-                    {cur.q.options.map((o, k) => {
-                      const L = letters[k];
-                      return (
-                        <button key={k} type="button" className={`answer-opt queue-opt${L === String(cur.q.answer || '').trim().toUpperCase() ? ' picked' : ''}`}
-                          disabled={Boolean(busy)} onClick={() => choose(cur, L)} data-testid="queue-opt" data-letter={L}>{o}</button>
-                      );
-                    })}
-                  </div>
+                  <div className="tiny muted">{pick.many
+                    ? `多选题${cur.q.answer ? `，资料答案：${cur.q.answer}` : '，资料上没有答案'}。点选项选上 / 取消，选好了按下面的大按钮；不知道就都不选，入库后交给 AI 出`
+                    : cur.q.answer ? `资料答案：${cur.q.answer}。点一个选项 = 资料答案就是它，自动下一题` : '资料上没有答案：点一个选项当资料答案；不知道就点「没问题」，入库后交给 AI 出'}</div>
+                  <ChoicePick pick={pick} options={cur.q.options} disabled={Boolean(busy)} testid="queue"
+                    onChoose={(L) => choose(cur, L, pick.newType)} />
                 </>
               ) : (
                 <>
@@ -799,9 +832,10 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
             </div>
           ) : (
             <div className="answer-actions sticky">
-              <button className="btn big" data-testid="queue-ok" disabled={Boolean(busy) || typeIssue} onClick={() => ok(cur)}
+              <button className="btn big" data-testid="queue-ok" disabled={Boolean(busy) || typeIssue} onClick={mainRun}
                 title={typeIssue ? '题型不对，要先在下面改成这门课有的题型' : ''}>
-                {cur.pending ? (cur.kind === 'q' ? '✓ 没问题，下一题' : '✓ 没问题，下一处') : '下一处'}
+                {mine ? `✓ ${pick.newType ? `改成${pick.many ? '多选' : '单选'}，` : ''}${pick.sel ? `资料答案 ${pick.sel}` : '资料上没有答案'}，下一题`
+                  : cur.pending ? (cur.kind === 'q' ? '✓ 没问题，下一题' : '✓ 没问题，下一处') : '下一处'}
               </button>
             </div>
           )}
@@ -831,7 +865,7 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, resolve, markQ
   );
 }
 
-function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, marked, resolve, markQ, optionIssues, fillOptions, retakePage, commit, toQueue }) {
+function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, marked, resolve, markQ, headFixes, retakePage, commit, toQueue }) {
   const { issues, pendingIssues, draft, types } = data;
   // 勾选几道一起标记删除
   const [picked, setPicked] = useState(() => new Set());
@@ -882,12 +916,7 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
         {jobIssues.filter((i) => !i.resolved).map((i) => (
           <IssueLine key={i.id} issue={i} busy={busy} onOk={() => resolve([i.id])} />
         ))}
-        {optionIssues ? (
-          <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="fill-options-row">
-            <span className="small">{optionIssues} 道选择题的选项不齐</span>
-            <button className="btn" data-testid="fill-options" disabled={Boolean(busy)} onClick={fillOptions}>从原文找回选项</button>
-          </div>
-        ) : null}
+        {headFixes}
         {marked.size ? (
           <div className="row small" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="review-marked-total">
             <span>已标记删除 {marked.size} 道，入库时删掉</span>

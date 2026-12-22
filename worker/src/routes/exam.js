@@ -13,6 +13,7 @@ import { masteryWrites } from '../lib/mastery.js';
 import { wrongbookWrites } from '../lib/wrongbook.js';
 import { attemptOpenGuard, lastWriteLanded } from '../lib/write-guard.js';
 import { answerInputError } from '../lib/answer-input.js';
+import { isManyShape } from '../lib/choice.js';
 
 export const examRouter = new Hono();
 
@@ -107,6 +108,7 @@ async function loadPaper(db, attemptId, { withAnswers = true, withCorrect = fals
       questionType: row.question_type,
       typeName: type.name,
       inputWidget: type.widget,
+      many: isManyShape(type),   // 多选题：页面给方框、能选几个
       needsAi: type.needsAi,
       // 这道题在本卷值几分（§6.4.7：分值由模板给、记在 attempt_questions 上）。
       // 报告页要按题加总"客观题满分""主观题满分"，不能再写死"作文 30 分"。

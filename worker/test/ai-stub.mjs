@@ -131,6 +131,13 @@ function reply(promptText) {
     if (material) return withExpl({ choice: material === 'A' ? 'B' : 'A' });
     return withExpl({ choice: m ? m[1] : 'A' });
   }
+  // 多选题（2026-12-22）：有资料答案照资料答，【不服】时回头两个以外的；没有资料答案回前两个选项；【只选一个】回一个
+  if (promptText.includes('把正确选项全部选出来')) {
+    const all = [...promptText.matchAll(/^\s*([A-Z])\s*[.、．]/gm)].map((m) => m[1]);
+    if (material && !promptText.includes('【不服】')) return withExpl({ choices: [...material.replace(/[^A-Z]/g, '')] });
+    if (promptText.includes('【只选一个】')) return withExpl({ choices: all.slice(0, 1) });
+    return withExpl({ choices: promptText.includes('【不服】') ? all.slice(-2) : all.slice(0, 2) });
+  }
   if (promptText.includes('blanks 的长度必须正好是')) {
     const n = Number(promptText.match(/正好是\s*(\d+)/)?.[1] || 1);
     const parts = material ? material.split(/[；;]/).map((x) => x.trim()) : null;
@@ -199,9 +206,11 @@ const splitLog = [];
 //   Excel 的 "第 N 行　题号：1；题干：…；A：…；答案：B" → 一行一道题。
 // 问答题（【题型码】N. 题干）的答案里"数字. "开头的分点照偷懒的模型拆成单独的选择题，分点下面那几行丢掉（当选项没读出来）——
 // 由 Worker 按原文的加粗、空行并回去（lib/import-essay.js）。行末的【加粗】原样抄进题干，由 Worker 去掉。
+// "二、多项选择题" 单独一行 → 后面的题另起一部分、大题名照抄；题型照样写 single_choice（照偷懒的模型），由 Worker 按大题名和答案改。
 function stubSplit(prompt) {
   const blocks = [...prompt.matchAll(/【第 (\d+) (?:张照片|段)[^】]*】\n([\s\S]*?)(?=\n\n【第 |$)/g)];
-  const questions = [];
+  let questions = [];
+  const sections = [{ title: '单项选择题', questions }];
   const answerKey = [];
   let inKey = false;
   for (const [, pageNo, text] of blocks) {
@@ -209,6 +218,8 @@ function stubSplit(prompt) {
     for (const ln of text.split('\n')) {
       if (!ln.trim() || /^【工作表/.test(ln)) continue;
       if (/^参考答案/.test(ln.trim())) { inKey = true; continue; }
+      const many = ln.trim().match(/^[一二三四五六七八九十]+、\s*(多项选择题|多选题)$/);
+      if (many) { questions = []; sections.push({ title: many[1], questions }); continue; }
       if (inKey) {
         const range = ln.match(/^(\d+)\s*-\s*(\d+)\s+([A-Z]+)$/);
         if (range) { [...range[3]].forEach((a, i) => answerKey.push({ section: null, no: Number(range[1]) + i, answer: a, explanation: null, pageNo: Number(pageNo) })); continue; }
@@ -250,8 +261,9 @@ function stubSplit(prompt) {
       for (const o of ln.matchAll(/([A-D])\)\s*(.+?)(?=\s{2,}[A-D]\)|$)/g)) q.options.push(`${o[1]}. ${o[2].trim()}`);
     }
   }
-  if (dropOptions) for (const q of questions) q.options = null;
-  return { sections: [{ type: '选择填空', title: '单项选择题', passage: null, printedCount: null, continues: prompt.includes('上一段最后一部分'), questions }], answerKey };
+  if (dropOptions) for (const s of sections) for (const q of s.questions) q.options = null;
+  return { sections: sections.filter((s, i) => !i || s.questions.length).map((s, i) => ({ type: '选择填空', title: s.title, passage: null, printedCount: null,
+    continues: !i && prompt.includes('上一段最后一部分'), questions: s.questions })), answerKey };
 }
 
 const server = http.createServer((req, res) => {

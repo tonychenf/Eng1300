@@ -7,6 +7,8 @@ import { examReadiness } from '../lib/paper.js';
 import { answerKeyProblems } from '../lib/answer-check.js';
 import { loadPackByCourse, loadPacksForCourses } from '../lib/subject-pack.js';
 import { isQuotaError } from '../lib/auth.js';
+import { answerPlace, planTypeChange } from '../lib/type-change.js';
+import { answerLetters } from '../lib/choice.js';
 
 export const bankRouter = new Hono();
 
@@ -117,7 +119,7 @@ bankRouter.get('/stats', async (c) => {
  */
 async function publishedUngradable(db) {
   const { results: qs } = await db.prepare(
-    `SELECT question_id, course_code, exam_id, ord, question_type, answer FROM questions
+    `SELECT question_id, course_code, exam_id, ord, question_type, answer, options FROM questions
       WHERE status = '已发布' AND retired_at IS NULL`
   ).all();
   if (!qs.length) return [];
@@ -234,9 +236,8 @@ bankRouter.get('/exams/:examId', async (c) => {
   // 读不出能力包不拦校对页（题面、答案照样要能看能改），只是不标这一项。
   let pack = null;
   try { pack = await loadPackByCourse(c.env.DB, exam.course_code); } catch { pack = null; }
-  const pointsTypeOf = (code) => {
-    try { return pack ? pack.typeOf(code).gradingStrategy === 'AI_SCORE_POINTS' : false; } catch { return false; }
-  };
+  const typeOf = (code) => { try { return pack ? pack.typeOf(code) : null; } catch { return null; } };
+  const pointsTypeOf = (code) => typeOf(code)?.gradingStrategy === 'AI_SCORE_POINTS';
 
   const shaped = sections.map((s) => ({
     ...s,
@@ -248,10 +249,17 @@ bankRouter.get('/exams/:examId', async (c) => {
         knowledgePoints: q.tag_names ? q.tag_names.split('||') : [],
         items: itemsBy.get(q.question_id) || [],
         pointsType: pointsTypeOf(q.question_type),
+        typeName: typeOf(q.question_type)?.name || q.question_type,
       })),
   }));
 
-  return c.json({ exam: shapeContentGroup(exam), sections: shaped, parsingNotes: notes });
+  return c.json({
+    exam: shapeContentGroup(exam), sections: shaped, parsingNotes: notes,
+    // 本学科的题型，给校对页改题型用。页面拿它们算"答案换到哪儿了"，和保存时是同一段代码（lib/type-change.js）
+    types: pack ? [...pack.types.values()].map((t) => ({
+      code: t.code, name: t.name, widget: t.widget, answerShape: t.answerShape, gradingStrategy: t.gradingStrategy,
+    })) : [],
+  });
 });
 
 // 校对：修改单题
@@ -271,8 +279,64 @@ bankRouter.patch('/questions/:questionId', async (c) => {
     }, 422);
   }
 
+  // ---- 改题型（2026-12-22）：答案要跟着搬到新题型要的地方（lib/type-change.js）----
+  const optionsAfter = 'options' in body ? (body.options?.length ? body.options : null)
+    : (() => { try { return JSON.parse(existing.options || 'null'); } catch { return null; } })();
+  let nextType = existing.question_type;
+  let moved = null;      // 答案换了地方：{ place, answer, rows, dropOptions }
+  let checkPack = null;  // 下面加采分点、标准答案自检也要用，读一次就够
+  if ('questionType' in body && body.questionType !== existing.question_type) {
+    const { pack, refusal } = await packForCheck(c, existing.course_code);
+    if (refusal) return refusal;
+    checkPack = pack;
+    const to = pack.types.get(body.questionType);
+    if (!to) {
+      return c.json({
+        error: 'invalid_type',
+        message: `这门课没有题型 ${JSON.stringify(body.questionType)}（有：${[...pack.types.values()].map((t) => t.name).join('、')}）`,
+      }, 400);
+    }
+    const { results: rows } = await c.env.DB.prepare('SELECT * FROM question_items WHERE question_id = ? ORDER BY item_ord').bind(questionId).all();
+    moved = planTypeChange({
+      question: { ...existing, ...('stem' in body ? { stem: body.stem } : {}) }, items: rows,
+      from: pack.types.get(existing.question_type) || null, to,
+    });
+    if (answerPlace(to) === 'choice' && !(optionsAfter?.length >= 2)) {
+      return c.json({ error: 'options_required', message: `「${to.name}」要有选项，这道题${optionsAfter?.length ? '只有一个' : '还没有'}：先把选项填上再改题型` }, 422);
+    }
+    if (moved) {
+      // 单选、多选之间随便换：答案都是选项字母，作答记录照样对得上。别的换法答案的结构变了，学员做过的题旧记录就对不上
+      const used = await c.env.DB.prepare('SELECT 1 AS x FROM answer_records WHERE question_id = ? LIMIT 1').bind(questionId).first();
+      if (used) {
+        return c.json({
+          error: 'question_type_locked',
+          message: `学员已经做过这道题，不能改成「${to.name}」（作答记录会对不上）。要改，停用这道题，再加一道新题`,
+        }, 409);
+      }
+    }
+    nextType = to.code;
+    // 答案跟着题型动了、又没说答案确认了没有：不能还当它是确认过的
+    if (!('answerState' in body)) {
+      const has = moved ? 'answer' in body ? Boolean(body.answer) : Boolean(moved.answer) || moved.rows.some((r) => r.answer)
+        : Boolean('answer' in body ? body.answer : existing.answer);
+      body.answerState = has ? '待核' : '缺答案';
+      if (existing.status === '已发布' && !('status' in body)) body.status = '草稿';
+    }
+    if (moved) {
+      if (!('answer' in body)) body.answer = moved.answer;
+      if (moved.dropOptions) body.options = null;
+    }
+  }
+  // 多选题的答案按字母排好存（"B、A、D" → "ABD"），比对、显示都省事；写的不是选项字母的原样留着，由自检报出来
+  if (typeof body.answer === 'string' && body.answer.trim() && ('questionType' in body || 'options' in body || existing.options)) {
+    const types = checkPack || await loadPackByCourse(c.env.DB, existing.course_code).catch(() => null);
+    const t = types?.types.get(nextType);
+    if (t?.widget === 'choice') body.answer = answerLetters(body.answer)?.join('') ?? body.answer;
+  }
+
   const fields = [];
   const binds = [];
+  if (nextType !== existing.question_type) { fields.push('question_type = ?'); binds.push(nextType); }
   for (const [key, col] of [
     ['stem', 'stem'],
     ['answer', 'answer'],
@@ -283,7 +347,7 @@ bankRouter.patch('/questions/:questionId', async (c) => {
   }
   if ('options' in body) {
     fields.push('options = ?');
-    binds.push(body.options ? JSON.stringify(body.options) : null);
+    binds.push(body.options?.length ? JSON.stringify(body.options) : null);
   }
   // answerState 与 status 可能在同一次请求里一起改（"录完答案顺手发布"），
   // 所以先算出这次改完之后答案状态是什么，再拿它去卡 status。
@@ -338,9 +402,11 @@ bankRouter.patch('/questions/:questionId', async (c) => {
   //
   // 上面那个 `answer` 字段对填空题是**装饰**：判分读的是 question_items.answer。
   // 不让改这里的话，校对页看得见答案却改不动，而在"参考答案"框里改完还会以为改好了。
-  const existingItems = (await c.env.DB.prepare(
+  // 换了题型、答案换了地方的：旧单元整个换成新的，下面的 items、addItems 都是对着新单元说的
+  const existingItems = moved ? moved.rows : (await c.env.DB.prepare(
     'SELECT * FROM question_items WHERE question_id = ? ORDER BY item_ord'
   ).bind(questionId).all()).results || [];
+  const newRows = moved ? [...moved.rows] : [];
   // 改之前的样子：下面的标准答案自检要分清"这次改坏了"和"本来就是坏的"，说法不一样
   const itemsBefore = existingItems.map((r) => ({ ...r }));
 
@@ -429,15 +495,17 @@ bankRouter.patch('/questions/:questionId', async (c) => {
           message: `这道题没有第 ${JSON.stringify(raw)} 个采分点可删（只能删采分点、步骤）`,
         }, 400);
       }
-      existingItems.splice(i, 1);
-      itemDeletes.push(ord);
+      const [gone] = existingItems.splice(i, 1);
+      // 这次改题型刚搬过来的，库里还没有：不插就是了
+      if (newRows.includes(gone)) newRows.splice(newRows.indexOf(gone), 1);
+      else itemDeletes.push(ord);
     }
     if (adds.length) {
       const { pack, refusal } = await packForCheck(c, existing.course_code);
       if (refusal) return refusal;
       let type;
       try {
-        type = pack.typeOf(existing.question_type);
+        type = pack.typeOf(nextType);
       } catch (e) {
         if (!e?.code) throw e;
         return c.json({ error: e.code, message: String(e.message).replace(/^[a-z_]+: /, '') }, 422);
@@ -508,12 +576,13 @@ bankRouter.patch('/questions/:questionId', async (c) => {
   // 只在动到判分的请求上查（确认、发布、改答案、改得分单元）：只改考点、改解析的请求不该被
   // 一道早就有问题的题卡住——那种题由整卷发布和看板（publishedUngradable）兜着。
   // 校对页保存时整张表单都发过来，所以"动没动到判分"看的是请求里有没有这些键，不是值变没变。
-  const gradingTouched = ['answer', 'answerState', 'status', 'items', 'addItems', 'removeItems']
+  const gradingTouched = ['answer', 'answerState', 'status', 'items', 'addItems', 'removeItems', 'questionType', 'options']
     .some((k) => k in body);
   if (nextAnswerState === ANSWER_CONFIRMED && gradingTouched) {
     const { pack, refusal } = await packForCheck(c, existing.course_code);
     if (refusal) return refusal;
-    const after = { ...existing, ...('answer' in body ? { answer: body.answer } : {}) };
+    const after = { ...existing, question_type: nextType, ...('answer' in body ? { answer: body.answer } : {}),
+      ...('options' in body ? { options: JSON.stringify(body.options?.length ? body.options : null) } : {}) };
     const problems = answerKeyProblems(pack, after, existingItems, '这道题');
     if (problems.length) {
       const confirming = existing.answer_state !== ANSWER_CONFIRMED;
@@ -531,14 +600,15 @@ bankRouter.patch('/questions/:questionId', async (c) => {
     }
   }
 
-  if (fields.length) {
-    binds.push(questionId);
-    await c.env.DB.prepare(`UPDATE questions SET ${fields.join(', ')} WHERE question_id = ?`)
-      .bind(...binds).run();
-  }
-
-  // 得分单元一个 batch 写完：删、改、加要么全成、要么全不成——删了旧点没加上新点，题就判不了了
+  // 题目本身和得分单元一个 batch 写完：删、改、加要么全成、要么全不成——删了旧点没加上新点、
+  // 题型改了答案没搬过去，题就判不了了
   const itemStmts = [
+    ...(fields.length ? [c.env.DB.prepare(`UPDATE questions SET ${fields.join(', ')} WHERE question_id = ?`)
+      .bind(...binds, questionId)] : []),
+    ...(moved ? [c.env.DB.prepare('DELETE FROM question_items WHERE question_id = ?').bind(questionId)] : []),
+    ...newRows.map((r) => c.env.DB.prepare(
+      `INSERT INTO question_items (question_id, item_ord, subject_id, item_kind, answer, weight) VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(questionId, r.item_ord, r.subject_id, r.item_kind, r.answer, r.weight)),
     ...itemDeletes.map((ord) => c.env.DB.prepare(
       'DELETE FROM question_items WHERE question_id = ? AND item_ord = ?').bind(questionId, ord)),
     ...itemWrites.map(([col, val, ord]) => c.env.DB.prepare(
@@ -572,7 +642,7 @@ bankRouter.patch('/questions/:questionId', async (c) => {
     }
   }
 
-  return c.json({ ok: true });
+  return c.json({ ok: true, questionType: nextType, answerState: nextAnswerState });
 });
 
 // 存疑记录：标记已处理 / 撤销
@@ -703,7 +773,7 @@ export async function publishExam(c, examId) {
   // 和上面"确认了却没有答案"是同一类矛盾，所以同样整卷拒绝、不扣下；要先发别的题，
   // 把有问题的那几道退回「待核」（待核的题不随整卷发布）。
   const { results: confirmedQs } = await c.env.DB.prepare(
-    `SELECT question_id, ord, question_type, answer FROM questions
+    `SELECT question_id, ord, question_type, answer, options FROM questions
       WHERE exam_id = ? AND status != '存疑' AND answer_state = ? AND retired_at IS NULL
       ORDER BY ord`
   ).bind(examId, ANSWER_CONFIRMED).all();

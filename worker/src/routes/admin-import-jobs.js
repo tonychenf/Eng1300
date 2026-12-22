@@ -24,6 +24,7 @@ import { planGroupImport } from '../import/group-import.js';
 import { checkDraft } from '../lib/import-checks.js';
 import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel } from '../lib/import-queue.js';
 import { fillOptionsFromSource } from '../lib/import-options.js';
+import { settleChoiceTypes } from '../lib/import-choice.js';
 
 export const importJobsRouter = new Hono();
 
@@ -423,6 +424,25 @@ importJobsRouter.post('/jobs/:id/fill-options', async (c) => {
     if (!r.meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
   }
   return c.json({ ok: true, filled: filled.length, missing });
+});
+
+// 选择题是单选还是多选，按大题名、资料答案重新定一遍（settleChoiceTypes）。拆题合并时已经自动定过；这个给加多选题型之前
+// 拆好、已经在核对的草稿用：整个「多项选择题」部分都按单选放着，不用一道道改。跑几遍结果一样
+importJobsRouter.post('/jobs/:id/settle-choices', async (c) => {
+  const db = c.env.DB;
+  const job = await loadJob(db, c.req.param('id'));
+  if (!job) return bad(c, 404, 'not_found', '没有这个导入任务');
+  if (job.status !== '待核对' || !job.draft) return bad(c, 409, 'not_reviewing', `任务${job.status}，现在不能改题`);
+  const types = await subjectTypes(db, job.subject_id);
+  const all = job.draft.sections.flatMap((s) => s.questions);
+  const before = new Map(all.map((q) => [q.id, q.questionType]));
+  settleChoiceTypes(job.draft.sections, types);
+  const changed = all.filter((q) => before.get(q.id) !== q.questionType).map((q) => q.id);
+  if (changed.length) {
+    const r = await saveDraft(db, job.job_id, job.draft, '待核对');
+    if (!r.meta.changes) return bad(c, 409, 'not_reviewing', '任务的状态刚变过，刷新再看');
+  }
+  return c.json({ ok: true, changed: changed.length });
 });
 
 importJobsRouter.post('/jobs/:id/pages/:no/ok', async (c) => {

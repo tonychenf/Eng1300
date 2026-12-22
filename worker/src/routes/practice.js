@@ -11,6 +11,7 @@ import { loadPackByCourse, settingInt as packSettingInt, typeInClause } from '..
 import { wrongbookWrites } from '../lib/wrongbook.js';
 import { practiceAnswerGuard, lastWriteLanded } from '../lib/write-guard.js';
 import { answerInputError } from '../lib/answer-input.js';
+import { isManyShape } from '../lib/choice.js';
 import { pickableSql } from '../lib/pickable.js';
 import { withPointReasons } from '../lib/tutor.js';
 import {
@@ -243,6 +244,7 @@ practiceRouter.get('/practice/:id/next', async (c) => {
       typeName: pack.typeOf(q.question_type).name,
       // 作答控件以题型声明为准（同 exam.js loadPaper）：按题型名猜，生化名词解释会被当成选择题、整页白屏
       inputWidget: pack.typeOf(q.question_type).widget,
+      many: isManyShape(pack.typeOf(q.question_type)),
       needsAi: pack.typeOf(q.question_type).needsAi,
       stem: q.stem,
       options: q.options ? JSON.parse(q.options) : null,

@@ -15,6 +15,7 @@ import { chat, costOf, resolveSettings } from '../lib/ai.js';
 import { auditStmt } from '../lib/audit.js';
 import { ANSWER_CONFIRMED } from '../lib/pickable.js';
 import { JUDGE_KINDS } from '../lib/question-items.js';
+import { answerLetters, choiceTypes, isManyShape, severalLetters } from '../lib/choice.js';
 
 export const answersRouter = new Hono();
 const bad = (c, status, error, message, extra = {}) => c.json({ error, message, ...extra }, status);
@@ -26,6 +27,37 @@ export function sameAnswer(a, b) {
   const n = (x) => String(x ?? '').normalize('NFKC').replace(/\s+/g, '').replace(/[.。;；,，]+$/, '')
     .replace(/[/;；,，、|]+/g, '/').toLowerCase();
   return n(a) !== '' && n(a) === n(b);
+}
+
+/** 这道题的两个答案算不算一样：选择题按选项字母比（多选题不分先后："B、A、D" = "ABD"），别的按上面那条。 */
+function sameFor(q, a, b) {
+  if (q.options) {
+    const [x, y] = [a, b].map((v) => answerLetters(v));
+    if (x && y) return x.join('') === y.join('');
+  }
+  return sameAnswer(a, b);
+}
+
+/**
+ * 题型像是认错了（2026-12-22，用户："选择的时候现在只能单选，但是可能有多选"）：
+ *   单选题，资料、书上的答案却是几个选项字母 → 更像多选；多选题，答案只有一个字母（没说是不定项） → 可能漏了、也可能是单选。
+ * 回 { text, code, name, answer }：换成哪个题型、换完答案该是什么（不改就是 null）；没毛病、这门课没有另一种题型时回 null / 只有 text。
+ */
+function typeHint(q, cur, types) {
+  if (q.widget !== 'choice' || !q.options) return null;
+  const { one, many } = choiceTypes(types);
+  if (!isManyShape({ answerShape: q.answer_shape })) {
+    const from = severalLetters(q.book_answer, JSON.parse(q.options)) ? q.book_answer : severalLetters(cur, JSON.parse(q.options)) ? cur : null;
+    if (!from) return null;
+    const answer = severalLetters(from).join('');
+    const text = `${from === cur && !q.book_answer ? '答案' : '资料上的答案'}是 ${answer}，有 ${answer.length} 个字母，题型却是「${q.type_name || '单选'}」：更像多选题`;
+    return many ? { text, code: many.code, name: many.name, answer } : { text: `${text}（这门课没有多选题型，要在「能力包」页加一个）` };
+  }
+  if (answerLetters(cur)?.length === 1 && !/不定项/.test(`${q.section_type} ${q.stem}`)) {
+    const text = `题型是「${q.type_name || '多选'}」，答案只有一个字母：是不是漏了，或者其实是单选题`;
+    return one ? { text, code: one.code, name: one.name, answer: null } : { text };
+  }
+  return null;
 }
 
 /**
@@ -77,7 +109,7 @@ function differs(q, cur, ref, where) {
     const miss = pointsNotIn(q.points, ref);
     return miss.length ? `第 ${miss.join('、')} 个采分点在${where}里找不到，看看是不是 AI 自己加的` : null;
   }
-  return sameAnswer(ref, cur) ? null : '';
+  return sameFor(q, ref, cur) ? null : '';
 }
 
 /** 这门课里答案还没确认完的第一个内容组（按内容组的排序）：开课引导的「去核答案」、核完一章接着核下一章都用它。 */
@@ -94,12 +126,17 @@ async function loadExam(db, examId) {
   const { results: qs } = await db.prepare(
     `SELECT q.question_id, q.ord, q.section_type, q.question_type, q.stem, q.options, q.answer, q.answer_explanation,
             q.answer_state, q.answer_source, q.source_page, q.retired_at, q.status,
-            (SELECT t.grading_strategy FROM subject_question_types t
-              WHERE t.subject_id = q.subject_id AND t.type_code = q.question_type) AS strategy,
+            t.grading_strategy AS strategy, t.name AS type_name, t.input_widget AS widget, t.answer_shape,
             f.confidence, f.stem_problem, f.handwritten, f.book_answer
        FROM questions q LEFT JOIN answer_review_flags f ON f.question_id = q.question_id
+       LEFT JOIN subject_question_types t ON t.subject_id = q.subject_id AND t.type_code = q.question_type
       WHERE q.exam_id = ? ORDER BY q.section_id, q.ord, q.question_id`
   ).bind(examId).all();
+  const { results: types } = await db.prepare(
+    `SELECT t.type_code AS code, t.name, t.input_widget AS widget, t.answer_shape AS answerShape
+       FROM subject_question_types t JOIN courses co ON co.subject_id = t.subject_id
+      WHERE co.course_code = ? ORDER BY t.sort_order, t.type_code`
+  ).bind(exam.course_code).all();
   const { results: items } = await db.prepare(
     'SELECT * FROM question_items WHERE question_id IN (SELECT question_id FROM questions WHERE exam_id = ?) ORDER BY question_id, item_ord'
   ).bind(examId).all();
@@ -110,12 +147,14 @@ async function loadExam(db, examId) {
     const judges = (itemsBy.get(q.question_id) || []).filter((r) => JUDGE_KINDS.includes(r.item_kind));
     q.points = judges.length || q.strategy === 'AI_SCORE_POINTS' ? judges.map((r) => String(r.answer ?? '').trim()) : null;
   }
-  return { exam, qs: qs.filter((q) => !q.retired_at), itemsBy };
+  return { exam, qs: qs.filter((q) => !q.retired_at), itemsBy, types };
 }
 
 /** 一道题的疑点和排位（越小越靠前）。 */
-export function reviewRank(q, cur) {
+export function reviewRank(q, cur, types = []) {
   const reasons = [];
+  const hint = typeHint(q, cur, types);
+  if (hint) reasons.push({ kind: 'type', text: hint.text });
   if (q.stem_problem) reasons.push({ kind: 'stem', text: `做题时发现的问题：${q.stem_problem}` });
   // book_answer 有两个来处：导入时资料上印着的答案、后来传的原书答案页，都是"原书上的答案"
   const book = q.book_answer && cur ? differs(q, cur, q.book_answer, '资料答案') : null;
@@ -127,9 +166,9 @@ export function reviewRank(q, cur) {
     reasons.push({ kind: 'missing', text: q.points ? '还没有采分点（这类题交卷后按采分点批改）' : '还没有答案' });
   }
   const rank = reasons.some((r) => r.kind === 'stem') ? 0
-    : reasons.some((r) => r.kind === 'book' || r.kind === 'hand') ? 1
+    : reasons.some((r) => ['type', 'book', 'hand'].includes(r.kind)) ? 1
       : reasons.some((r) => r.kind === 'unsure' || r.kind === 'missing') ? 2 : 3;
-  return { rank, reasons };
+  return { rank, reasons, hint };
 }
 
 function shapeQuestion(q, items, rk) {
@@ -142,6 +181,9 @@ function shapeQuestion(q, items, rk) {
     // 按采分点判的题：逐点给人看、能改；reference 是拆采分点依据的那段（资料答案，没有就是原来的整段参考答案）
     points: q.points ? items.filter((r) => JUDGE_KINDS.includes(r.item_kind)).map((r) => ({ ord: r.item_ord, answer: r.answer, weight: r.weight })) : null,
     reference: q.points ? q.book_answer || q.answer || null : null,
+    // 多选题要能点几个选项；typeHint 是"题型像是认错了"时一下能换成的那个
+    typeName: q.type_name || q.question_type, many: q.widget === 'choice' && isManyShape({ answerShape: q.answer_shape }),
+    typeHint: rk.hint?.code ? rk.hint : null,
     rank: rk.rank, reasons: rk.reasons,
   };
 }
@@ -150,15 +192,22 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
   const data = await loadExam(c.env.DB, c.req.param('examId'));
   if (!data) return bad(c, 404, 'not_found', '没有这个内容组');
   const todo = [];
+  // 已经确认过、可是资料答案有几个字母、题却是单选的：多半是以前只选得了一个时确认的。不重新排进队列（人看过的不替人推翻），
+  // 单列出来、给到校对页那道题的入口
+  const doubtful = [];
   let confirmed = 0;
   let bookSame = 0;
   for (const q of data.qs) {
     const items = data.itemsBy.get(q.question_id) || [];
     const cur = currentAnswer(q, items);
-    const rk = reviewRank(q, cur);
+    const rk = reviewRank(q, cur, data.types);
     // 和书上一致 = 有答案、又没有"对不上"这条疑点（不另比一遍：比对是这个接口里最费 CPU 的一步）
     if (q.book_answer && cur && !rk.reasons.some((r) => r.kind === 'book')) bookSame++;
-    if (q.answer_state === ANSWER_CONFIRMED) { confirmed++; continue; }
+    if (q.answer_state === ANSWER_CONFIRMED) {
+      confirmed++;
+      if (rk.hint?.answer) doubtful.push({ questionId: q.question_id, ord: q.ord, sectionType: q.section_type, answer: cur, text: rk.hint.text });
+      continue;
+    }
     todo.push(shapeQuestion(q, items, rk));
   }
   todo.sort((a, b) => a.rank - b.rank || a.ord - b.ord);
@@ -172,9 +221,10 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
   return c.json({
     // status：核完之后页面上给「发布」还是说「已发布」（逐题核对的最后一步，2026-12-21）
     exam: { examId: data.exam.exam_id, label: data.exam.label, status: data.exam.status },
-    total: data.qs.length, confirmed, flagged, rest,
+    total: data.qs.length, confirmed, flagged, rest, doubtful,
     // 这两样这一页处理不了、要去校对页：没勾掉的存疑记录（有一条就发布不了）、标着存疑的题（不随整章发布）
     openNotes: Number(notes.results[0]?.n || 0),
+    types: data.types,   // 单选 / 多选当场换题型要用
     held: data.qs.filter((q) => q.status === '存疑').length,
     nextExam: shapeNextPending(next.results[0]),
     bookCompare: book.length ? { compared: book.length, same: bookSame, rate: bookSame / book.length } : null,
@@ -199,7 +249,7 @@ answersRouter.post('/exams/:examId/confirm-rest', async (c) => {
     if (!ids.has(q.question_id) || q.answer_state === ANSWER_CONFIRMED) continue;
     const items = data.itemsBy.get(q.question_id) || [];
     // 整组确认只确认"没有疑点的"：页面给的名单里混进了有疑点的，也留下来让人一道道看
-    const rk = reviewRank(q, currentAnswer(q, items));
+    const rk = reviewRank(q, currentAnswer(q, items), data.types);
     if (rk.rank < 3) { kept.push({ questionId: q.question_id, ord: q.ord, reason: rk.reasons.map((r) => r.text).join('；') }); continue; }
     const problems = answerKeyProblems(pack, q, items, `第 ${q.ord} 题`);
     if (problems.length) { kept.push({ questionId: q.question_id, ord: q.ord, reason: problems.join('；') }); continue; }
@@ -288,7 +338,7 @@ answersRouter.post('/exams/:examId/answer-page', async (c) => {
       // 一致的确认（依据 = 原书比对）；已经确认过的不动。几个采分点只是"都出自书上"、不是逐字一样，不在这里替人确认
       // （没有别的疑点就进"其余"，最后一下确认）。题面本身有问题的不替人确认：答案对上了，题面坏不坏还得人看
       if (q.stem_problem && q.answer_state !== ANSWER_CONFIRMED) stemKept.push(no);
-      else if (q.answer_state !== ANSWER_CONFIRMED && sameAnswer(ans, cur)) {
+      else if (q.answer_state !== ANSWER_CONFIRMED && sameFor(q, ans, cur)) {
         st.push(db.prepare(
           `UPDATE questions SET answer_state = '已确认', answer_reviewed_by = ?, answer_reviewed_at = datetime('now')
             WHERE question_id = ? AND answer_state <> '已确认'`
@@ -307,7 +357,7 @@ answersRouter.get('/exams/:examId/checklist', async (c) => {
   if (!data) return bad(c, 404, 'not_found', '没有这个内容组');
   const rows = data.qs.map((q) => {
     const items = data.itemsBy.get(q.question_id) || [];
-    return { q, cur: currentAnswer(q, items), rk: reviewRank(q, currentAnswer(q, items)) };
+    return { q, cur: currentAnswer(q, items), rk: reviewRank(q, currentAnswer(q, items), data.types) };
   }).sort((a, b) => a.rk.rank - b.rk.rank || a.q.ord - b.q.ord);
   const L = [`# 答案核对单：${data.exam.label}`, '', `共 ${rows.length} 题，已确认 ${rows.filter((r) => r.q.answer_state === ANSWER_CONFIRMED).length} 题。拿不准的排在前面。`, ''];
   L.push('| 题 | 题干 | 答案 | 状态 | 要看的 |', '|---|---|---|---|---|');

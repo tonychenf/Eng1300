@@ -3,6 +3,7 @@ import { get, post } from '../api.js';
 import { Alert, Empty, Loading, PageHead } from '../components/ui.jsx';
 import { optionLetter, optionText } from '../components/questions.jsx';
 import { useSubject } from '../subject.jsx';
+import { answerLetters } from '../../../worker/src/lib/choice.js';
 
 export default function WrongBook() {
   const { courses: subjectCourses } = useSubject();
@@ -138,12 +139,15 @@ export default function WrongBook() {
                       <div style={{ marginBottom: 10 }}>
                         {it.options.map((o, i) => {
                           const letter = optionLetter(o, i);
+                          const right = answerLetters(it.correctAnswer) || [];
+                          const mine = answerLetters(it.lastAnswer)?.includes(letter);
                           let cls = 'choice';
-                          if (letter === it.correctAnswer) cls += ' right';
-                          else if (letter === it.lastAnswer) cls += ' wrong';
+                          if (right.includes(letter)) cls += ' right';
+                          else if (mine) cls += ' wrong';
                           return (
                             <div key={i} className={cls}>
-                              <span><span className="key">{letter}.</span> {optionText(o)}</span>
+                              <span><span className="key">{letter}.</span> {optionText(o)}
+                                {right.length > 1 && right.includes(letter) && !mine ? <span className="tiny missed-opt"> 漏选</span> : null}</span>
                             </div>
                           );
                         })}

@@ -10,8 +10,9 @@ export const ITEM_KINDS = ['BLANK', 'SCORE_POINT', 'OPTION', 'STEP'];
 //   输入单元（BLANK / OPTION）：学生逐个填，作答是 {"序号":"答案"} 的 JSON
 //   判定单元（SCORE_POINT / STEP）：学生写一整段，判分时才拆成采分点
 // 这个区分不是又一个枚举分支——判分循环对两类一视同仁，只有拆答案这一步要分开。
-export const INPUT_KINDS = ['BLANK', 'OPTION'];
-export const JUDGE_KINDS = ['SCORE_POINT', 'STEP'];
+import { INPUT_KINDS, JUDGE_KINDS } from './item-kinds.js';
+
+export { INPUT_KINDS, JUDGE_KINDS };
 
 /** 只吃库里那一行的形状（snake_case）。测试也构造同一种形状，免得测的是另一条路。 */
 export function toItem(row, where) {

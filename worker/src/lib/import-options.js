@@ -9,6 +9,7 @@
 import { QUESTION_START } from '../import/doc-text.js';
 import { optionLetters } from './import-checks.js';
 import { readHandwriting } from './import-hand.js';
+import { answerLetters, isManyShape } from './choice.js';
 
 const LETTERS = 'ABCDEFGH';
 const FULL = 'ＡＢＣＤＥＦＧＨ';
@@ -197,13 +198,17 @@ const DROPPED_DOUBT = '选项没读出来（模型给的格式不对），请对
  */
 export function fillOptionsFromSource(sections, pages, types) {
   const choice = new Set(types.filter((t) => t.widget === 'choice').map((t) => t.code));
+  const many = new Set(types.filter((t) => t.widget === 'choice' && isManyShape(t)).map((t) => t.code));
   const loc = sourceLocator(pages);
   const filled = [];
   let missing = 0;
   for (const s of sections) {
     for (const q of s.questions) {
       if (!choice.has(q.questionType)) continue;
-      const done = optionsComplete(q.options) && q.options.length >= 4;
+      // 四个齐了就不找了。多选题常有五个（A–E），模型只写出前四个也看不出缺，照样去原文找；
+      // 答案里有选项之外的字母（答案 ABE、只有 A–D）说明还少，也找
+      const beyond = (answerLetters(q.answer) || []).some((l) => LETTERS.indexOf(l) >= (q.options || []).length);
+      const done = optionsComplete(q.options) && q.options.length >= 4 && !many.has(q.questionType) && !beyond;
       const hit = loc.find(q);
       if (!hit) { if (!done) missing++; continue; }
       if (done) continue;
