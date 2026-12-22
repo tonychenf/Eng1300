@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 多选题、改题型、回到刚才那道、一个按钮校对完的浏览器检查，三种宽度各走一遍（2026-12-22，用户当天提的三件事）：
 #   核答案：资料答案有几个字母的一打开就按多选勾好，按一下连题型一起确认；能点选、能换回单选、能撤销；离开再进来停在原处；
+#   核答案能跳过：跳过的不改库、别的看完再接着核，先发布也行（跳过的不发布），离开再进来还记得；
 #   校对页：列表点开第 15 题、回来停在第 15 题；「✓ 确认校对无误，下一题」一下存三样进下一道；改题型；
 #   学员：多选题能勾几个，练习、模考报告、错题本都说得清哪个漏选了；导入核对页也能多选。
 # UI_SHOTS=目录 可截图。
@@ -80,6 +81,12 @@ OPT='["A. 甲","B. 乙","C. 丙","D. 丁"]'
     q "$E" 6 single_choice '还没有答案的题' '' 缺答案 草稿
     for n in $(seq 7 20); do q "$E" "$n" single_choice "第 $n 道凑数的单选" C 待核 草稿; done
   done
+  # 核答案的跳过（2026-12-22）：每种宽度一章，前三道没有答案（要看），后两道没有疑点
+  for k in 0 1 2; do
+    E="sk-$k"; chapter "$E" "跳过第 $((k+1)) 章" $((k*10+100)) 待校对
+    for n in 1 2 3; do q "$E" "$n" single_choice "拿不准的第 $n 题" '' 缺答案 草稿; done
+    for n in 4 5; do q "$E" "$n" single_choice "没有疑点的第 $n 题" C 待核 草稿; done
+  done
   chapter mc-learn "给学员的一章" 5 已发布
   q mc-learn 1 multi_choice '学员多选一' ABD 已确认 已发布
   q mc-learn 2 multi_choice '学员多选二' AC 已确认 已发布
@@ -87,7 +94,7 @@ OPT='["A. 甲","B. 乙","C. 丙","D. 丁"]'
   echo "INSERT INTO knowledge_points (tag_id, name, subject_id) VALUES ('kp-uimc', '多选考点', $SID); INSERT INTO question_knowledge_points (question_id, tag_id) VALUES ('mc-learn-q1', 'kp-uimc'), ('mc-learn-q2', 'kp-uimc');"
 } > "$WORK/seed.sql"
 exec_sql "$(cat "$WORK/seed.sql")"
-[ "$(one "SELECT COUNT(*) FROM questions;")" = 62 ] || { echo "题没写进去"; exit 1; }
+[ "$(one "SELECT COUNT(*) FROM questions;")" = 77 ] || { echo "题没写进去"; exit 1; }
 V=$(A "$BASE/admin/subjects/$SID/template" | jq -r '.version')
 A -X PUT "$BASE/admin/subjects/$SID/template" -d "{\"version\":$V,\"items\":[{\"label\":\"多选题\",\"filter\":{\"questionTypes\":[\"multi_choice\"]},\"pickUnit\":\"QUESTION\",\"questionCount\":2,\"scorePerQuestion\":10}]}" | jq -e '.items | length == 1' >/dev/null || { echo "组卷模板没存上"; exit 1; }
 

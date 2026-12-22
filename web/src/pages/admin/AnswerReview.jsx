@@ -15,6 +15,8 @@ import { PointsEditor, pointsPatch } from '../../components/PointsEditor.jsx';
 //   多选题点选项是选上 / 取消，选好了按大按钮（2026-12-22）；单选 / 多选认错了当场换，别的题型去校对页改（带着这道题过去，
 //   改完回到这里接着核）；离开再进来，从上次那道接着（lib/last-seen.js）。
 //   每一下都能撤销（答案、答案状态改回去；停用的恢复）；「上一题」回看刚处理的；电脑上 Enter / 选项字母 / ← 也行。
+//   拿不准的先「跳过」（2026-12-22，用户："核答案是可以跳过的，被跳过的后面再来核就行"）：不改库，只记在这台设备上；别的看完了
+//   再问要不要接着核跳过的，不核也能先把别的确认、发布，跳过的不会发布，下次进来接着核。
 //   从导入页过来（?from=import）是第 2 步，导入页出答案的结果带过来显示。
 // 「对」「改」走校对页那个保存接口（带标准答案自检、确认留痕），不另写一套。
 // 三个入口都进这里（2026-12-22，用户："按上面两条改"）：导入资料入库之后、上传题库之后 / 开课引导的「去核答案」、
@@ -44,6 +46,7 @@ function Review({ examId }) {
   const [trail, setTrail] = useState([]);       // 处理过的：{ q（处理之前的样子）, did（做了什么）, run（撤销） }
   const [viewing, setViewing] = useState(null); // 「上一题」回看的那一条（trail 里的）
   const [undo, setUndo] = useState(null);
+  const [skipped, setSkipped] = useState(() => recall(`skipped.${examId}`) || []); // 先跳过、后面再核的（题目编号）
   const [editing, setEditing] = useState(false);
   const top = useRef(null);
 
@@ -59,7 +62,11 @@ function Review({ examId }) {
     return r || true;
   }
 
-  const flagged = data?.flagged || [];
+  // 有疑点的分两份：flagged 是现在要看的，later 是先跳过、后面再核的
+  const all = data?.flagged || [];
+  const later = all.filter((q) => skipped.includes(q.questionId));
+  const flagged = all.filter((q) => !skipped.includes(q.questionId));
+  useEffect(() => { if (data) remember(`skipped.${examId}`, later.map((q) => q.questionId)); }, [data, skipped]);
   useEffect(() => {
     if (!nav || !data) return;
     const ids = new Set(flagged.map((q) => q.questionId));
@@ -89,8 +96,8 @@ function Review({ examId }) {
         ? { items: inputItems(q).map((it) => ({ ord: it.ord, answer: it.answer })) }
         : { answer: q.answer }),
   }));
-  function handled(q, did, run) {
-    const entry = { q, did, run };
+  function handled(q, did, run, isSkip = false) {
+    const entry = { q, did, run, isSkip };
     setTrail((t) => [...t.filter((x) => x.q.questionId !== q.questionId), entry]);
     setUndo(entry);
     setViewing(null);
@@ -123,6 +130,19 @@ function Review({ examId }) {
     if (!(await act('删掉', () => post(`${qPath(q)}/retire`)))) return;
     handled(q, `第 ${q.ord} 题已删掉（停用）`, () => act('撤销', () => post(`${qPath(q)}/restore`)));
     setNav(next);
+  }
+  // 跳过：不改库，移到后面；撤销就是现在接着核这道
+  function skip(q) {
+    const next = after(q);
+    setError('');
+    setSkipped((s) => [...s, q.questionId]);
+    handled(q, `第 ${q.ord} 题先跳过了，后面再核`, async () => { setSkipped((s) => s.filter((id) => id !== q.questionId)); return true; }, true);
+    setNav(next);
+  }
+  function resumeSkipped() {
+    setUndo(null);
+    setNav(later.map((q) => q.questionId));
+    setSkipped([]);
   }
   async function runUndo(entry) {
     setUndo(null);
@@ -163,7 +183,7 @@ function Review({ examId }) {
   async function confirmRest(andPublish) {
     const rest = data.rest;
     const ask = andPublish
-      ? `把其余 ${rest.length} 道没有疑点的题全部确认，然后发布这一章？\n每道题先跑一遍标准答案自检，过不了的留下、不发布。`
+      ? `把其余 ${rest.length} 道没有疑点的题全部确认，然后发布这一章？\n每道题先跑一遍标准答案自检，过不了的留下、不发布。${later.length ? `\n跳过的 ${later.length} 道不动，也不发布，后面再核。` : ''}`
       : `整组确认这 ${rest.length} 题？每道题先跑一遍标准答案自检，过不了的留下。`;
     if (!confirm(ask)) return;
     const r = await act('整组确认', () => post(`/admin/bank/exams/${examId}/confirm-rest`, { ids: rest.map((q) => q.questionId) }));
@@ -192,9 +212,9 @@ function Review({ examId }) {
     : { ready: Boolean(pick.sel), run: () => choose(cur, pick.sel, pick.newType), why: '先点选项，选出答案',
       text: `✓ ${pick.newType ? `改成${pick.many ? '多选' : '单选'}，` : ''}${pick.sel ? `答案 ${pick.sel}` : '先选出答案'}${pick.sel ? '，下一题' : ''}` };
 
-  // 键盘（电脑上）：Enter 对、A–H 选答案（多选题是选上 / 取消）、← 上一题。在输入框里打字时不管
+  // 键盘（电脑上）：Enter 对、A–H 选答案（多选题是选上 / 取消）、← 上一题、→ 跳过。在输入框里打字时不管
   const keys = useRef(null);
-  keys.current = { cur, busy, editing, mainOk, choose, back, pick };
+  keys.current = { cur, busy, editing, mainOk, choose, back, pick, skip };
   useEffect(() => {
     const onKey = (e) => {
       const k = keys.current;
@@ -208,6 +228,8 @@ function Review({ examId }) {
         e.preventDefault(); k.mainOk.run();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault(); k.back();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault(); k.skip(k.cur);
       } else if (/^[a-h]$/i.test(e.key) && k.pick.letters.includes(e.key.toUpperCase())) {
         e.preventDefault();
         const L = e.key.toUpperCase();
@@ -221,6 +243,7 @@ function Review({ examId }) {
   if (error && !data) return <Alert>{error}</Alert>;
   if (!data) return <Loading />;
   const { rest } = data;
+  const bigBtn = later.length ? 'btn ghost big' : 'btn big';   // 还有跳过的：「接着核」是主按钮，发布退到次要
   const pct = data.total ? Math.round((data.confirmed / data.total) * 100) : 100;
 
   return (
@@ -237,7 +260,8 @@ function Review({ examId }) {
       <div className="card card-pad" style={{ marginBottom: 12 }} data-testid="answers-head">
         <div className="spread">
           <strong className="small" data-testid="answers-progress">
-            {flagged.length ? `还剩 ${flagged.length} 道有疑点的要看` : '有疑点的都看完了'} · 已确认 {data.confirmed} / 共 {data.total} 题
+            {flagged.length ? `还剩 ${flagged.length} 道有疑点的要看${later.length ? `，另有 ${later.length} 道跳过的` : ''}`
+              : later.length ? `还剩 ${later.length} 道跳过的没核` : '有疑点的都看完了'} · 已确认 {data.confirmed} / 共 {data.total} 题
           </strong>
           {data.bookCompare ? <span className="tiny muted" data-testid="answers-book-rate">和资料、书上的答案一致 {(data.bookCompare.rate * 100).toFixed(1)}%（比了 {data.bookCompare.compared} 题）</span> : null}
         </div>
@@ -249,7 +273,7 @@ function Review({ examId }) {
           </label>
           <button className="btn ghost sm" onClick={downloadChecklist} data-testid="answers-checklist">下载核对单</button>
         </div>
-        <p className="tiny muted queue-keys" style={{ margin: '6px 0 0' }}>键盘：Enter 对 · 字母键选答案（多选题是选上 / 取消） · ← 上一题</p>
+        <p className="tiny muted queue-keys" style={{ margin: '6px 0 0' }}>键盘：Enter 对 · 字母键选答案（多选题是选上 / 取消） · ← 上一题 · → 跳过</p>
         {busy ? <p className="small" style={{ margin: '8px 0 0' }}>{busy}…</p> : null}
       </div>
 
@@ -269,7 +293,7 @@ function Review({ examId }) {
           {viewing.q.options ? <div className="stack" style={{ gap: 6 }}>{viewing.q.options.map((o, k) => <div key={k} className="answer-opt">{o}</div>)}</div> : null}
           <div className="tiny muted">处理之前的答案：{viewing.q.answer ?? '（没有）'}</div>
           <div className="answer-actions">
-            <button className="btn big" disabled={Boolean(busy)} onClick={() => runUndo(viewing)} data-testid="answers-past-undo">撤销这一下</button>
+            <button className="btn big" disabled={Boolean(busy)} onClick={() => runUndo(viewing)} data-testid="answers-past-undo">{viewing.isSkip ? '现在核这道' : '撤销这一下'}</button>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button className="btn ghost sm" disabled={!backEntry} onClick={back} data-testid="answers-back">上一题</button>
@@ -317,6 +341,7 @@ function Review({ examId }) {
           {editing ? null : <div className="answer-actions sticky">
             <button className="btn big" data-testid="answers-ok" disabled={Boolean(busy) || !mainOk.ready} onClick={mainOk.run}
               title={mainOk.ready ? '' : mainOk.why}>{mainOk.text}</button>
+            <button className="btn ghost answer-skip" data-testid="answers-skip" disabled={Boolean(busy)} onClick={() => skip(cur)} title="先不核，移到后面">跳过</button>
           </div>}
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             {cur.options && !cur.points ? null : <button className="btn ghost sm" data-testid="answers-fix" disabled={Boolean(busy)} onClick={() => setEditing(!editing)}>{editing ? '先不改' : '改'}</button>}
@@ -327,7 +352,15 @@ function Review({ examId }) {
         </div>
       ) : (
         <div className="card card-pad stack" data-testid="answers-no-flagged" ref={top}>
-          <strong>有疑点的都核完了</strong>
+          <strong>{later.length ? `还有 ${later.length} 道跳过的没核` : '有疑点的都核完了'}</strong>
+          {later.length ? (
+            <>
+              <div className="answer-actions">
+                <button className="btn big" data-testid="answers-resume-skipped" disabled={Boolean(busy)} onClick={resumeSkipped}>接着核跳过的 {later.length} 道</button>
+              </div>
+              <p className="small muted" style={{ margin: '6px 0' }}>现在不核也行：没核的不会发布，下次从章节列表进来接着核。</p>
+            </>
+          ) : null}
           {data.openNotes || data.held ? (
             <div data-testid="answers-notes"><Alert>
               {data.openNotes ? `还有 ${data.openNotes} 条解析存疑记录没勾掉，勾完才能发布。` : ''}
@@ -340,8 +373,8 @@ function Review({ examId }) {
               <p className="small" style={{ margin: 0 }}>其余 {rest.length} 道没有疑点（AI 有把握、和书上的不矛盾）。{data.openNotes ? '一下全部确认' : '一下全部确认并发布这一章'}；每道先跑一遍标准答案自检，过不了的留下。</p>
               <div className="answer-actions">
                 {data.openNotes
-                  ? <button className="btn big" data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>其余 {rest.length} 道全部确认</button>
-                  : <button className="btn big" data-testid="answers-confirm-publish" disabled={Boolean(busy)} onClick={() => confirmRest(true)}>其余 {rest.length} 道全部确认并发布</button>}
+                  ? <button className={bigBtn} data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>其余 {rest.length} 道全部确认</button>
+                  : <button className={bigBtn} data-testid="answers-confirm-publish" disabled={Boolean(busy)} onClick={() => confirmRest(true)}>其余 {rest.length} 道全部确认并发布</button>}
               </div>
               {data.openNotes ? null : (
                 <div className="row" style={{ gap: 8 }}>
@@ -349,15 +382,16 @@ function Review({ examId }) {
                 </div>
               )}
             </>
-          ) : data.exam.status === '已发布' ? (
+          ) : data.exam.status === '已发布' && !data.unpublished ? (
             <p className="small" style={{ margin: 0 }} data-testid="answers-published">这一章已发布。改题、撤回发布在<Link to={`/admin/bank/${examId}`}>校对页</Link>。</p>
-          ) : data.openNotes ? (
-            <p className="small" style={{ margin: 0 }}>答案都确认了。</p>
+          ) : data.exam.status !== '已发布' && later.length && !data.confirmed ? null : data.openNotes ? (
+            <p className="small" style={{ margin: 0 }}>{later.length ? '别的答案都确认了。' : '答案都确认了。'}</p>
           ) : (
             <>
-              <p className="small" style={{ margin: 0 }}>答案都确认了，可以发布这一章。</p>
+              <p className="small" style={{ margin: 0 }}>{data.exam.status === '已发布' ? `这一章已发布，还有 ${data.unpublished} 道答案确认了、没发布。`
+                : later.length ? `核好的 ${data.confirmed} 道可以先发布。` : '答案都确认了，可以发布这一章。'}</p>
               <div className="answer-actions">
-                <button className="btn big" data-testid="answers-publish" disabled={Boolean(busy)} onClick={publishNow}>发布</button>
+                <button className={bigBtn} data-testid="answers-publish" disabled={Boolean(busy)} onClick={publishNow}>{data.exam.status === '已发布' ? `发布这 ${data.unpublished} 道` : later.length ? `先发布核好的 ${data.confirmed} 道` : '发布'}</button>
               </div>
             </>
           )}

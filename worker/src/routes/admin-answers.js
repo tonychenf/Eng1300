@@ -226,6 +226,8 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
     openNotes: Number(notes.results[0]?.n || 0),
     types: data.types,   // 单选 / 多选当场换题型要用
     held: data.qs.filter((q) => q.status === '存疑').length,
+    // 答案确认了、还没发布的：先跳过几道就发布了这一章，后来核完的那几道要再发布一次（2026-12-22）
+    unpublished: data.qs.filter((q) => q.answer_state === ANSWER_CONFIRMED && q.status === '草稿').length,
     nextExam: shapeNextPending(next.results[0]),
     bookCompare: book.length ? { compared: book.length, same: bookSame, rate: bookSame / book.length } : null,
   });

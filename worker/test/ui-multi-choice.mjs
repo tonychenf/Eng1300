@@ -100,6 +100,52 @@ async function oneWidth([width, height, label], i) {
   await okBtn.click();
   check(`${label}｜再换回多选、勾 BD、确认 → 库里 BD 已确认；到下一道要看的（第 6 题，还没有答案）`, `${await isCard(6)}/${await state(2)}`, 'true/multi_choice:BD:已确认:草稿:0');
 
+  // ================= 核答案：先跳过，后面再核 =================
+  const SK = `sk-${i}`;
+  const skCard = (n) => until(async () => (await card.getAttribute('data-qid', { timeout: 300 }).catch(() => '')) === `${SK}-q${n}`);
+  // 库里 5 道题的答案:答案状态:题目状态
+  const skDb = async () => (await api(`/admin/bank/exams/${SK}`)).sections.flatMap((s) => s.questions).sort((a, b) => a.ord - b.ord)
+    .map((q) => `${q.answer ?? '-'}:${q.answer_state}:${q.status}`).join(' ');
+  const [NONE, C0] = ['-:缺答案:草稿', 'C:待核:草稿'];
+  const optSel = (L) => page.locator(`[data-testid="answers-opt"][data-letter="${L}"]`);
+  const doSkip = async () => { if (width === 1280) { await page.evaluate(() => document.activeElement?.blur()); await page.keyboard.press('ArrowRight'); } else await T('answers-skip').click(); };
+  const left = async () => (await text(T('answers-progress'))).split(' · ')[0];
+  await page.goto(`${BASE}/admin/bank/${SK}/answers`, { waitUntil: 'networkidle' });
+  const skipB = await T('answers-skip').boundingBox().catch(() => null);
+  check(`${label}｜核答案有「跳过」：在大按钮旁边、整个在屏幕里、够大；没有答案按不动大按钮的题也能跳过`,
+    `${await skCard(1)}/${await inView(T('answers-skip'))}/${(skipB?.height || 0) >= 44 && (skipB?.width || 0) >= 44}/${await okBtn.isDisabled()}/${await T('answers-skip').isEnabled()}`, 'true/true/true/true/true');
+  await shot(page, label, '10-核答案-跳过');
+  await doSkip();
+  check(`${label}｜跳过第 1 题（${width === 1280 ? '键盘 →' : '点'}）：到第 2 题，写明跳过了 1 道，库里一点没动`,
+    `${await skCard(2)}/${await left()}/${await skDb()}`, `true/还剩 2 道有疑点的要看，另有 1 道跳过的/${[NONE, NONE, NONE, C0, C0].join(' ')}`);
+  await T('answers-undo').click();
+  check(`${label}｜跳过也能撤销：回到第 1 题，不算跳过了`, `${await skCard(1)}/${await left()}`, 'true/还剩 3 道有疑点的要看');
+  await doSkip();
+  await skCard(2);
+  await optSel('B').click();
+  check(`${label}｜第 2 题核完：到第 3 题，不回头去问跳过的`, await skCard(3), true);
+  await optSel('D').click();
+  const resume = T('answers-resume-skipped');
+  check(`${label}｜别的看完了：说还有 1 道跳过的，给「接着核」，也给「其余的确认并发布」`,
+    `${await shows(resume)}/${await text(resume)}/${await text(T('answers-confirm-publish'))}/${await inView(T('answers-confirm-publish'))}`, 'true/接着核跳过的 1 道/其余 2 道全部确认并发布/true');
+  await shot(page, label, '11-核答案-还有跳过的');
+  dialogs = [];
+  await T('answers-confirm-publish').click();
+  await until(async () => /已发布 4 道/.test(await text(T('answers-msg'), 500)));
+  check(`${label}｜不核跳过的、先发布别的：问的时候说清跳过的不发布；4 道发布了，跳过的那道没动`,
+    `${/跳过的 1 道不动，也不发布/.test(dialogs.join())}/${await skDb()}`, `true/${NONE} B:已确认:已发布 D:已确认:已发布 C:已确认:已发布 C:已确认:已发布`);
+  await page.goto(`${BASE}/admin/bank`, { waitUntil: 'networkidle' });
+  await page.goto(`${BASE}/admin/bank/${SK}/answers`, { waitUntil: 'networkidle' });
+  check(`${label}｜离开再进来：还记得跳过了 1 道`, `${await shows(resume)}/${await left()}`, 'true/还剩 1 道跳过的没核');
+  await resume.click();
+  check(`${label}｜「接着核」：到第 1 题`, `${await skCard(1)}/${await left()}`, 'true/还剩 1 道有疑点的要看');
+  await optSel('A').click();
+  check(`${label}｜核完跳过的：这一章已经发布过，说清还有 1 道没发布、给按钮`, await until(async () => (await text(T('answers-publish'), 500)) === '发布这 1 道'), true);
+  await T('answers-publish').click();
+  check(`${label}｜  点一下：5 道都发布了，页面说已发布`, `${await shows(T('answers-published'))}/${await skDb()}`,
+    'true/A:已确认:已发布 B:已确认:已发布 D:已确认:已发布 C:已确认:已发布 C:已确认:已发布');
+  check(`${label}｜  不横向滚动`, await noOverflow(page), true);
+
   // ================= 校对页：列表位置 =================
   await page.goto(`${BASE}/admin/bank/${EX}`, { waitUntil: 'networkidle' });
   const row = (n) => page.locator(`button[data-qid="${Q(n)}"]`);
