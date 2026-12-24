@@ -14,6 +14,7 @@ import { greeting, lastSevenDays, streakDays } from '../lib/activity.js';
 const TILES = [
   { key: 'practice', icon: 'target', title: '专项练习', desc: '先摸底，再按薄弱考点反复练', to: '/practice/new', tone: 'indigo' },
   { key: 'exam', icon: 'exam', title: '模拟考试', desc: '按考纲组卷，限时作答', to: '/exam/new', tone: 'violet' },
+  { key: 'words', icon: 'letters', title: '背单词', desc: '看中文写英文，写错的过几个再考', to: '/words', tone: 'amber' },
   { key: 'wrong', icon: 'book', title: '错题本', desc: '做错的题集中订正、看错因', to: '/wrongbook', tone: 'rose' },
   { key: 'assess', icon: 'chart', title: '能力评估', desc: '各考点掌握情况与分数预测', to: '/assessment', tone: 'emerald' },
 ];
@@ -142,7 +143,9 @@ export default function UserHome() {
   const tierCount = assess?.tierCount || {};
   const touched = TIERS.reduce((s, t) => s + (tierCount[t.key] || 0), 0);
   const mastered = tierCount['已掌握'] || 0;
-  const tiles = practiceFirst ? TILES : [TILES[1], TILES[0], TILES[2], TILES[3]];
+  const tileOf = (key) => TILES.find((t) => t.key === key);
+  const hasWords = courses.some((c) => c.word_count > 0);
+  const tiles = [...(practiceFirst ? ['practice', 'exam'] : ['exam', 'practice']), ...(hasWords ? ['words'] : []), 'wrong', 'assess'].map(tileOf);
 
   const linkOf = (a) => {
     if (a.mode === 'EXAM') return a.status === '进行中' ? path(`/exam/${a.attempt_id}/take`) : path(`/exam/${a.attempt_id}/report`);
@@ -250,7 +253,7 @@ export default function UserHome() {
       </div>
 
       <h2 className="section-title">常用功能</h2>
-      <div className="tile-grid">
+      <div className={`tile-grid${tiles.length === 5 ? ' five' : ''}`}>
         {tiles.map((t, i) => (
           <Link key={t.key} className="action-tile reveal" style={{ '--d': `${420 + i * 50}ms` }} to={path(t.to)} data-testid={`home-tile-${t.key}`}>
             <span className={`tile-icon g-${t.tone}`}><Icon name={t.icon} size={22} /></span>

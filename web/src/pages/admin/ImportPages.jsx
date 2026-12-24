@@ -9,6 +9,7 @@ import { ChoicePick, useChoicePick } from '../../components/ChoicePick.jsx';
 import { buildQueue, keysAfter, openIds, pickPending, progressOf, resolvedIds, sourceLines } from '../../lib/review-queue.js';
 import { isManyShape } from '../../../../worker/src/lib/choice.js';
 import { settleChoiceTypes } from '../../../../worker/src/lib/import-choice.js';
+import { extractWordLists, hasMoreThanHeadings, isListedWord } from '../../../../worker/src/lib/import-words.js';
 
 // AI 拆题导入（改进阶段 2 第三期，PRD 7.1）。三个页面：
 //   /admin/import/new        选学科、传照片（当场质检：拍坏的不让传）、预估确认、开始
@@ -42,6 +43,12 @@ function estimate(items, price) {
   return total;
 }
 
+// 文档里有没有单词表（和服务端拆题时认的是同一个函数）；more：除了单词还有没有别的内容
+function wordsIn(pages) {
+  const x = extractWordLists(pages.map((text, i) => ({ pageNo: i + 1, text })));
+  return x.total ? { lists: x.lists, total: x.total, more: x.rest.some((p) => hasMoreThanHeadings(p.text)) } : null;
+}
+
 export function ImportNew() {
   const [sp] = useSearchParams();
   const nav = useNavigate();
@@ -54,6 +61,7 @@ export function ImportNew() {
   const itemsRef = useRef([]);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [wordsPick, setWordsPick] = useState('both');   // 认出单词表时：both 单词和题目都要 / only 只要单词
 
   useEffect(() => {
     get('/admin/subjects').then((r) => {
@@ -89,7 +97,7 @@ export function ImportNew() {
         try {
           const { documentPages } = await import('../../../../worker/src/import/doc-text.js');
           const r = await documentPages(f.name, new Uint8Array(await f.arrayBuffer()));
-          docs.push({ key: `${f.name}-${f.size}-${Math.random()}`, name: f.name, doc: r,
+          docs.push({ key: `${f.name}-${f.size}-${Math.random()}`, name: f.name, doc: r, words: wordsIn(r.pages),
             qc: { level: r.warnings.length ? 'yellow' : 'ok', problems: r.warnings.map((w, i) => ({ level: 'yellow', rule: `doc-${i}`, message: w })) } });
         } catch (e) {
           msgs.push(String(e.message || e).slice(0, 160));
@@ -150,6 +158,13 @@ export function ImportNew() {
   const est = estimate(items, cfg?.provider);
   const total = items.reduce((n, it) => n + pagesOf(it), 0);
   const photoCount = items.filter((x) => !x.doc).length;
+  // 认出来的单词表。整份就是单词表、又没有照片的，没有"题目"可要，不用人选
+  const wordDocs = items.filter((x) => x.words);
+  const wordLists = wordDocs.flatMap((x) => x.words.lists);
+  const wordTotal = wordDocs.reduce((n, x) => n + x.words.total, 0);
+  const justWords = wordTotal > 0 && photoCount === 0 && items.every((x) => x.words && !x.words.more);
+  const words = wordTotal > 0 && (justWords || wordsPick === 'only') ? 'only' : 'both';
+  const free = words === 'only' && photoCount === 0;   // 不识别、不拆题：一分钱不花，点了就好
   const problems = [];
   if (!subjectCode) problems.push('选一个学科');
   if (!items.length) problems.push('选照片或文档');
@@ -161,13 +176,13 @@ export function ImportNew() {
     const budget = cfg?.budget;
     const yellows = items.filter((x) => x.qc?.level === 'yellow').length;
     const msg = (photoCount
-      ? `共 ${total} 页（照片 ${photoCount} 张${total > photoCount ? `，文档 ${total - photoCount} 段` : ''}），预计识别花费${est == null ? '未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}，另加拆题（看「文字解析 AI」的单价）。`
+      ? `共 ${total} 页（照片 ${photoCount} 张${total > photoCount ? `，文档 ${total - photoCount} 段` : ''}），预计识别花费${est == null ? '未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}，${words === 'only' ? '只要单词，不拆题' : '另加拆题（看「文字解析 AI」的单价）'}。`
       : `共 ${total} 段文档文字，不用识别，只花拆题的钱（看「文字解析 AI」的单价）。`) +
       (yellows ? `\n有 ${yellows} 张标黄（拍歪 / 边上可能裁掉），确定看得清再继续。` : '') +
       (budget ? `\n本月已花 ${budget.spent} 元${budget.budget != null ? ` / 上限 ${budget.budget} 元` : ''}。` : '') +
       (budget?.over ? '\n⚠ 本月已经到上限了，继续会接着花。' : '') +
       (photoCount ? '\n\n照片传上去后在后台排队识别，关了页面也会继续；识别完照片立刻删掉。开始吗？' : '\n\n传上去后在后台拆题，关了页面也会继续。开始吗？');
-    if (!confirm(msg)) return;
+    if (!free && !confirm(msg)) return;
     try {
       setBusy('建任务…');
       const job = await post('/admin/import/jobs', { subjectCode, title: title.trim() || undefined });
@@ -187,8 +202,8 @@ export function ImportNew() {
         setBusy(`上传第 ${no} / ${all} 页…`);
         await put(`/admin/import/jobs/${job.id}/pages/${no}`, { image: await prepareUpload(it.file, UPLOAD_LONG) });
       }
-      setBusy(photoCount ? '开始识别…' : '开始拆题…');
-      await post(`/admin/import/jobs/${job.id}/start`, { estimateYuan: est == null ? null : Number(est.toFixed(4)), confirmOverBudget: Boolean(budget?.over) });
+      setBusy(photoCount ? '开始识别…' : free ? '正在认单词…' : '开始拆题…');
+      await post(`/admin/import/jobs/${job.id}/start`, { estimateYuan: est == null ? null : Number(est.toFixed(4)), confirmOverBudget: Boolean(budget?.over), words });
       itemsRef.current.forEach((x) => x.url && URL.revokeObjectURL(x.url));
       nav(`/admin/import/${job.id}`);
     } catch (e) {
@@ -270,15 +285,33 @@ export function ImportNew() {
           );
         })}
 
+        {wordTotal ? (
+          <div className="import-words stack" data-testid="import-words">
+            <strong>认出了单词表：{wordLists.length} 组，共 {wordTotal} 个单词</strong>
+            <WordLists lists={wordLists} />
+            {justWords ? <p className="small" style={{ margin: 0 }}>这份资料只有单词，不用 AI，导进来就能在「背单词」里背。</p> : (
+              <div className="words-scope" role="radiogroup" aria-label="要导入什么">
+                {[['both', '单词和题目都要', '单词直接认，别的内容交给 AI 拆题'],
+                  ['only', '只要单词', photoCount ? '识别完照片，只留单词，不拆题' : '不用 AI、不花钱，马上就好']].map(([v, name, note]) => (
+                    <label key={v} className={`words-scope-item${words === v ? ' on' : ''}`}>
+                      <input type="radio" name="imp-words" checked={words === v} disabled={Boolean(busy)} data-testid={`import-words-${v}`} onChange={() => setWordsPick(v)} />
+                      <span><strong>{name}</strong><br /><span className="small muted">{note}</span></span>
+                    </label>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
+
         <p className="small" data-testid="import-estimate">
-          共 <strong>{total}</strong> 页；{photoCount ? <>识别预计 {est == null ? '花费未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}</> : '文档不用识别'}
+          共 <strong>{total}</strong> 页；{photoCount ? <>识别预计 {est == null ? '花费未知（「图片解析 AI」没填单价）' : `约 ${est.toFixed(2)} 元`}</> : free ? '只要单词，不花钱' : '文档不用识别'}
           {cfg?.budget ? `；本月已花 ${cfg.budget.spent} 元${cfg.budget.budget != null ? ` / 上限 ${cfg.budget.budget} 元` : ''}` : ''}
         </p>
         {problems.length && !busy ? <p className="small" style={{ color: 'var(--warn)', margin: 0 }} data-testid="import-problems">还差：{problems.join('；')}</p> : null}
         {busy ? <p className="small" data-testid="import-busy">{busy}</p> : null}
         <div className="sticky-actions">
           <button className="btn" data-testid="import-start" disabled={Boolean(busy) || problems.length > 0 || (photoCount > 0 && !cfg?.provider)} onClick={start}>
-            {busy ? '上传中…' : photoCount ? '开始识别' : '开始拆题'}
+            {busy ? '上传中…' : photoCount ? '开始识别' : free ? `导入这 ${wordTotal} 个单词` : '开始拆题'}
           </button>
         </div>
       </div>
@@ -398,6 +431,39 @@ export function ImportJob() {
   );
 }
 
+// 认出来的单词表：一组一行，点开看每个词。onMark 给了（核对时）就能整组、逐个标记不要
+function WordLists({ lists, stateOf, onMark, busy }) {
+  const gone = (w) => (stateOf ? stateOf(w) : '');
+  return (
+    <div className="word-lists">
+      {lists.map((l, i) => {
+        const left = l.words.filter((w) => !gone(w));
+        const marked = l.words.filter((w) => gone(w) === '不要');
+        return (
+          <details key={i} className="word-list" data-testid="word-list">
+            <summary className="small">
+              <span className="word-list-name">{l.title || `第 ${i + 1} 组单词`}</span>
+              <span className="muted" data-testid="word-list-count">{left.length === l.words.length ? `${l.words.length} 个` : `要 ${left.length} / ${l.words.length} 个`}</span>
+            </summary>
+            {onMark && (left.length || marked.length) ? (
+              <button className="btn ghost sm" disabled={Boolean(busy)} data-testid="word-list-drop"
+                onClick={() => onMark((left.length ? left : marked).map((w) => w.id), left.length > 0)}>{left.length ? '这一组都不要' : '这一组还是要'}</button>
+            ) : null}
+            <ul>
+              {l.words.map((w, k) => (
+                <li key={w.id || k} data-testid="word-item" data-gone={gone(w) || undefined}>
+                  <span><strong>{w.word}</strong>　{w.stem}{gone(w) ? <span className="muted">（{gone(w)}）</span> : null}</span>
+                  {onMark && gone(w) !== '已经有了' ? <button className="btn ghost sm" disabled={Boolean(busy)} data-testid="word-drop" onClick={() => onMark([w.id], !gone(w))}>{gone(w) ? '还是要' : '不要'}</button> : null}
+                </li>
+              ))}
+            </ul>
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
 // 分批拆题的进度：一批拆好就存下（关了页面、失败了都留着），没拆成的下一分钟自动再试、太长的切两半
 // 原文：Word 里整段加粗的行读出来时末尾标着【加粗】（交给拆题看的记号），给人看时去掉记号、加粗显示
 // hl：要标亮的行（Set，行号从 0 数）；range：只显示这几行 [from, to]（逐题核对里只给这道题那几行，前后各带两行）
@@ -499,7 +565,8 @@ function Review(props) {
     if (!r) return;
     onCommitted(r);
     const notes = [r.deleted ? `删掉了标记的 ${r.deleted} 道` : '', r.duplicates ? `${r.duplicates} 道已经有了、没有重复加` : ''].filter(Boolean);
-    const done = `已入库 ${r.questions} 道题${notes.length ? `（${notes.join('；')}）` : ''}`;
+    const done = `已入库 ${r.words === r.questions ? `${r.words} 个单词` : `${r.questions} 道题`}${notes.length ? `（${notes.join('；')}）` : ''}`;
+    if (!r.toAnswer) { goAnswers(r.examId, `${done}。答案就是资料上的英文，点下面的大按钮全部确认并发布，就能背了。`); return; }
     setMsg(`${done}，正在生成答案和解析…`);
     // 一批 20 道，一批一批出到完（一百多道一次出不完，见 lib/ai-answers.js）；每出完一批报一次进度
     try {
@@ -526,8 +593,24 @@ function Review(props) {
     const r = await act('改题型', () => postIdempotent(`/admin/import/jobs/${jobId}/settle-choices`));
     if (r) setMsg(`${r.changed} 道选择题的题型改好了（单选 / 多选）`);
   }
+  // 单词表：答案就是资料上的英文，不用逐个核对，收着列出来，想看点开
+  const wordSecs = draft.sections.filter((s) => s.words && s.questions.length);
+  const live = draft.sections.flatMap((s) => s.questions.map((q) => ({ q, word: isListedWord(s, q) }))).filter(({ q }) => !marked.has(q.id) && !excluded.has(q.id));
+  const wordCount = live.filter((x) => x.word).length;
   const headFixes = (
     <>
+      {wordSecs.length ? (
+        <div data-testid="review-words" style={{ marginTop: 8 }}>
+          <p className="small" style={{ margin: 0 }}>
+            <strong>单词表 {wordSecs.length} 组，要加 {wordCount} 个单词</strong>：答案就是资料上的英文，不用一个个核。
+            {draft.wordsRepeated ? `资料里重复的 ${draft.wordsRepeated} 个只留了一份。` : ''}
+            {data.wordsElsewhere ? `有 ${data.wordsElsewhere} 个题库里别处也考过，为了每一组完整，照样加。` : ''}
+          </p>
+          <WordLists busy={busy} onMark={markQ}
+            lists={wordSecs.map((s) => ({ title: s.title, words: s.questions.map((q) => ({ id: q.id, word: q.answer || '（没写英文）', stem: q.stem })) }))}
+            stateOf={(w) => (marked.has(w.id) ? '不要' : excluded.has(w.id) ? '已经有了' : '')} />
+        </div>
+      ) : null}
       <Duplicates dups={dups} sections={draft.sections} busy={busy} keepQ={keepQ} />
       {nearIds.length > 1 ? (
         <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }} data-testid="near-row">
@@ -549,7 +632,7 @@ function Review(props) {
       ) : null}
     </>
   );
-  const shared = { marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit };
+  const shared = { wordCount, liveCount: live.length, marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit };
   const toPages = (pageNo) => {
     if (pageNo != null) {
       setOnlyIssues(false);
@@ -608,7 +691,7 @@ function itemName(it) {
   return '整份资料的这一处';
 }
 
-function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, resolve, markQ, headFixes, retakePage, commit, toPages }) {
+function QueueReview({ data, jobId, busy, act, latestRef, wordCount, liveCount, marked, excluded, resolve, markQ, headFixes, retakePage, commit, toPages }) {
   const { draft, types, pages } = data;
   const queue = useMemo(() => buildQueue(data), [data]);
   const byKey = useMemo(() => new Map(queue.map((it) => [it.key, it])), [queue]);
@@ -765,7 +848,6 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, reso
   }, []);
 
   const { left, done, total } = progressOf(queue);
-  const liveCount = draft.sections.reduce((n, s) => n + s.questions.filter((q) => !marked.has(q.id) && !excluded.has(q.id)).length, 0);
   const curPage = cur?.kind === 'q' ? pages.find((p) => p.pageNo === cur.q.pageNo) : cur?.page;
   const lines = cur?.kind === 'q' ? lineMap?.get(cur.q.id) : null;
   const srcPage = lines ? pages.find((p) => p.pageNo === lines.pageNo) : curPage;
@@ -802,8 +884,9 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, reso
           <strong>{liveCount ? '题面都看完了' : '没有要加的题'}</strong>
           {liveCount ? (
             <p className="small" style={{ margin: 0 }}>
-              共 {liveCount} 道题{marked.size ? `（标记删除的 ${marked.size} 道入库时删掉）` : ''}{excluded.size ? `；${excluded.size} 道已经有了，不再加` : ''}。
-              下一步：入库，AI 给每道题出答案和解析（资料上有答案的按资料），出完自动进第 2 步「核答案」。
+              {wordCount === liveCount ? `共 ${wordCount} 个单词` : `共 ${liveCount} 道题${wordCount ? `（其中 ${wordCount} 个单词）` : ''}`}{marked.size ? `（标记删除的 ${marked.size} 道入库时删掉）` : ''}{excluded.size ? `；${excluded.size} 道已经有了，不再加` : ''}。
+              {wordCount === liveCount ? '下一步：入库，再点一下全部确认并发布，就能在「背单词」里背了。'
+                : `下一步：入库，AI 给每道题出答案和解析（资料上有答案的按资料${wordCount ? '，单词不用出' : ''}），出完自动进第 2 步「核答案」。`}
             </p>
           ) : (
             <p className="small" style={{ margin: 0 }} data-testid="queue-nothing">
@@ -814,7 +897,7 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, reso
           {data.pendingIssues ? <p className="small" style={{ color: 'var(--danger)', margin: 0 }}>还有 {data.pendingIssues} 处可疑没处理，处理完才能入库（点「按页看」找）。</p> : null}
           {liveCount ? (
             <div className="answer-actions">
-              <button className="btn big" data-testid="queue-commit" disabled={Boolean(busy) || data.pendingIssues > 0} onClick={commit}>入库并出答案</button>
+              <button className="btn big" data-testid="queue-commit" disabled={Boolean(busy) || data.pendingIssues > 0} onClick={commit}>{wordCount === liveCount ? `入库 ${wordCount} 个单词` : '入库并出答案'}</button>
             </div>
           ) : null}
           <div className="row" style={{ gap: 8 }}>
@@ -928,7 +1011,7 @@ function QueueReview({ data, jobId, busy, act, latestRef, marked, excluded, reso
   );
 }
 
-function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit, toQueue }) {
+function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, setOnlyIssues, busy, act, wordCount, liveCount, marked, excluded, dupOf, keepQ, resolve, markQ, headFixes, retakePage, commit, toQueue }) {
   const { issues, pendingIssues, draft, types } = data;
   // 勾选几道一起标记删除
   const [picked, setPicked] = useState(() => new Set());
@@ -961,8 +1044,8 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
     if (!r) return;
     if (next) { setLastDone(null); setGoNo(next.pageNo); } else setLastDone(cur.pageNo);
   }
+  const intoBank = wordCount === liveCount ? '入库' : '入库并出答案';   // 全是单词：没有答案要出
   const firstIssuePage = shown.findIndex((p) => issues.some((i) => !i.resolved && i.pageNo === p.pageNo));
-  const liveCount = draft.sections.reduce((n, sec) => n + sec.questions.filter(live).length, 0);
   const jobIssues = issues.filter((i) => i.pageNo == null || i.scope === 'job');
   const qsOn = (p) => draft.sections.flatMap((s, si) => s.questions.map((q) => ({ ...q, si, section: s }))).filter((q) => q.pageNo === p.pageNo);
 
@@ -1066,7 +1149,7 @@ function PageReview({ data, jobId, cur, shown, pageIdx, setPageIdx, onlyIssues, 
 
       <div className="sticky-actions">
         <button className="btn" data-testid="review-commit" disabled={Boolean(busy) || pendingIssues > 0 || !liveCount} onClick={commit}>
-          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : !liveCount ? '没有要加的题' : marked.size ? `入库并出答案（删掉标记的 ${marked.size} 道）` : '入库并出答案'}
+          {pendingIssues > 0 ? `入库（还剩 ${pendingIssues} 处可疑）` : !liveCount ? '没有要加的题' : marked.size ? `${intoBank}（删掉标记的 ${marked.size} 道）` : intoBank}
         </button>
       </div>
     </div>

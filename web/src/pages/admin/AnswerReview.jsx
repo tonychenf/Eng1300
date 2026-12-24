@@ -370,7 +370,7 @@ function Review({ examId }) {
           ) : null}
           {rest.length ? (
             <>
-              <p className="small" style={{ margin: 0 }}>其余 {rest.length} 道没有疑点（AI 有把握、和书上的不矛盾）。{data.openNotes ? '一下全部确认' : '一下全部确认并发布这一章'}；每道先跑一遍标准答案自检，过不了的留下。</p>
+              <p className="small" style={{ margin: 0 }}>其余 {rest.length} 道没有疑点（{data.words && rest.every((q) => q.questionType === 'spell_word') ? '单词表里的词，答案就是资料上的英文' : 'AI 有把握、和书上的不矛盾'}）。{data.openNotes ? '一下全部确认' : '一下全部确认并发布这一章'}；每道先跑一遍标准答案自检，过不了的留下。</p>
               <div className="answer-actions">
                 {data.openNotes
                   ? <button className={bigBtn} data-testid="answers-confirm-rest" disabled={Boolean(busy)} onClick={() => confirmRest(false)}>其余 {rest.length} 道全部确认</button>
@@ -383,7 +383,7 @@ function Review({ examId }) {
               )}
             </>
           ) : data.exam.status === '已发布' && !data.unpublished ? (
-            <p className="small" style={{ margin: 0 }} data-testid="answers-published">这一章已发布。改题、撤回发布在<Link to={`/admin/bank/${examId}`}>校对页</Link>。</p>
+            <p className="small" style={{ margin: 0 }} data-testid="answers-published">这一章已发布。{data.words ? `学员打开这门课、点「背单词」，就能背这 ${data.words} 个单词。` : ''}改题、撤回发布在<Link to={`/admin/bank/${examId}`}>校对页</Link>。</p>
           ) : data.exam.status !== '已发布' && later.length && !data.confirmed ? null : data.openNotes ? (
             <p className="small" style={{ margin: 0 }}>{later.length ? '别的答案都确认了。' : '答案都确认了。'}</p>
           ) : (

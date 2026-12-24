@@ -10,6 +10,7 @@
 // 不各写一套；仓库里的种子文件不查（那是人整理好、测过的）。
 import { answerLetters, lettersOf } from './choice.js';
 import { pointsNotIn } from './answer-points.js';
+import { SPELL_TYPE, sharesSense, wordKey } from './word-sense.js';
 
 // ---- 归一化：空白、全半角、大小写、标点写法、选项标号不同，都算一样 ----
 
@@ -91,7 +92,22 @@ export const PASSAGE_CANDIDATES_SQL = `
    WHERE k.t <> '' AND (${HEAD} OR ${TAIL})
    ORDER BY (${HEAD} AND ${TAIL}) DESC, e.order_key, q.exam_id, s.section_id, q.ord, q.question_id LIMIT ${MAX_CANDIDATES}`;
 
+/** 同样拼写的单词（背单词的题）。?1 学科，?2 拼写（小写，JSON 数组）。 */
+export const WORD_CANDIDATES_SQL = `
+  SELECT q.question_id, q.exam_id, e.label, q.ord, q.stem, COALESCE(q.answer, i.answer) AS word
+    FROM questions q JOIN exams e ON e.exam_id = q.exam_id
+    LEFT JOIN question_items i ON i.question_id = q.question_id AND i.item_ord = 1
+   WHERE q.subject_id = ?1 AND q.question_type = '${SPELL_TYPE}' AND q.retired_at IS NULL
+     AND lower(trim(COALESCE(q.answer, i.answer))) IN (SELECT value FROM json_each(?2))
+   ORDER BY e.order_key, q.exam_id, q.ord, q.question_id LIMIT ${MAX_CANDIDATES}`;
+
 // ---- 比 ----
+
+/**
+ * 单词（看中文写英文、写着答案的）不按题面逐字比：同一个词几处写法常不一样（有没有词性、「（使）」、意思多写一个），
+ * 而意思一样的两个词（depress / frustrate 都是「使沮丧」）题面反而一样。看拼写，再看意思有没有重的。
+ */
+const isWord = (q) => q.type === SPELL_TYPE && Boolean(String(q.answer ?? '').trim());
 
 /** 两串字差几个（插、删、换各算一个）。超过 max 就不往下算了，回 max + 1。 */
 export function distance(a, b, max) {
@@ -226,9 +242,10 @@ function firstDiff(a, b) {
  * 核心：要加的题 sections（[{ passage, questions: [raw…] }]，id 在整份里唯一）和候选 bank 比。
  * bank.questions：没有原文的候选题；bank.passages：[{ passage, questions }]。
  * keep：人说了"还是要加"的题 id，照样列出来，只是不排除。
- * @returns {{ duplicates, excluded: Set<id>, flags }}
+ * @returns {{ duplicates, excluded: Set<id>, flags, wordsElsewhere }}
  *   duplicates：[{ ids, kept, where: 'bank'|'here', examId, questionId, label, no, title, stem, noAnswer }]，整篇的一条里有几个 id
  *   flags：要人看一眼的 [{ id（稳定）, kind, qid?, sectionIdx?, message, advice（核对页上怎么处理）, examId?, questionId? }]
+ *   wordsElsewhere：题库里别处也有、为了那一组单词完整照样加的有几个
  */
 export function matchDuplicates(sections, bank, { keep = [] } = {}) {
   const keepSet = new Set(keep);
@@ -251,6 +268,12 @@ export function matchDuplicates(sections, bank, { keep = [] } = {}) {
   }
   const bankPassages = (bank.passages || []).map((p) => ({ text: normText(p.passage), questions: p.questions.map((q) => prepare({ ...q, where: 'bank' })) }));
   const here = new Map();              // 这份资料里前面要加的题
+  const bankWords = new Map();         // 拼写 → 题库里的单词
+  const hereWords = new Map();         // 拼写 → 这份资料前面的单词
+  const addWord = (map, o) => { const k = wordKey(o.answer); map.set(k, [...(map.get(k) || []), o]); };
+  const findWord = (map, n) => (map.get(wordKey(n.answer)) || []).find((o) => sharesSense(o.stem, n.stem));
+  for (const w of bank.words || []) addWord(bankWords, { ...w, where: 'bank' });
+  let wordsElsewhere = 0;
   const herePassages = [];
 
   sections.forEach((s, si) => {
@@ -295,7 +318,19 @@ export function matchDuplicates(sections, bank, { keep = [] } = {}) {
       return;
     }
 
+    // 单词是一组一组背的：这一组多半题库里已经有了（≥ 一半），才把有过的去掉、只加新的；只碰上几个（样卷里考过 Unit 6 的
+    // 四个词）就整组照加——不然选 Unit 6 来背，少了四个词，人还不知道
+    const ws = news.filter(isWord);
+    const mostlyOld = ws.filter((n) => findWord(bankWords, n)).length * 2 >= ws.length;
     for (const n of news) {
+      if (isWord(n)) {
+        const inBank = findWord(bankWords, n);
+        const old = findWord(hereWords, n) || (mostlyOld ? inBank : null);
+        if (old && dup([n.id], old, { stem: shown(`${n.answer}　${n.stem}`, 60), noAnswer: false })) continue;
+        if (inBank && !mostlyOld) wordsElsewhere++;
+        addWord(hereWords, n);
+        continue;
+      }
       if (!n.identity) continue;
       const old = [...(byIdentity.get(n.identity) || []), ...(here.get(n.identity) || [])];
       const scored = old.map((o) => ({ o, ans: compareAnswers(n, o) }));
@@ -337,14 +372,14 @@ export function matchDuplicates(sections, bank, { keep = [] } = {}) {
       here.get(n.identity).push(n);
     }
   });
-  return { duplicates, excluded, flags };
+  return { duplicates, excluded, flags, wordsElsewhere };
 }
 
 // ---- 从库里取候选 ----
 
 const parse = (x) => { try { const v = JSON.parse(x); return Array.isArray(v) ? v : null; } catch { return null; } };
 
-/** 要加的题和库里的比（最多 3 条查询）。sections 的形状见 matchDuplicates。 */
+/** 要加的题和库里的比（最多 4 条查询）。sections 的形状见 matchDuplicates。 */
 export async function findDuplicates(db, subjectId, sections, { keep = [] } = {}) {
   const probe = (raws) => {
     const heads = new Set();
@@ -352,12 +387,15 @@ export async function findDuplicates(db, subjectId, sections, { keep = [] } = {}
     for (const raw of raws) { const k = coarseKeys(raw); if (k) { heads.add(k[0]); tails.add(k[1]); } }
     return heads.size ? [JSON.stringify([...heads]), JSON.stringify([...tails])] : null;
   };
-  const plainQs = sections.filter((s) => !s.passage).flatMap((s) => s.questions || []);
+  const loose = sections.filter((s) => !s.passage).flatMap((s) => s.questions || []);
+  const plainQs = loose.filter((q) => !isWord(q));
+  const spellings = [...new Set(loose.filter(isWord).map((q) => wordKey(q.answer)))];
   const qKeys = probe(plainQs.map(questionRaw));
   const pKeys = probe(sections.filter((s) => s.passage).map((s) => s.passage));
-  const [qRows, pRows] = await Promise.all([
+  const [qRows, pRows, wRows] = await Promise.all([
     qKeys ? db.prepare(QUESTION_CANDIDATES_SQL).bind(subjectId, ...qKeys).all().then((r) => r.results) : [],
     pKeys ? db.prepare(PASSAGE_CANDIDATES_SQL).bind(subjectId, ...pKeys).all().then((r) => r.results) : [],
+    spellings.length ? db.prepare(WORD_CANDIDATES_SQL).bind(subjectId, JSON.stringify(spellings)).all().then((r) => r.results) : [],
   ]);
   const rows = [...qRows, ...pRows];
   const items = new Map();
@@ -381,7 +419,8 @@ export async function findDuplicates(db, subjectId, sections, { keep = [] } = {}
     if (!passages.has(r.section_id)) passages.set(r.section_id, { passage: r.passage_text, questions: [] });
     passages.get(r.section_id).questions.push(shape(r));
   }
-  return matchDuplicates(sections, { questions: qRows.map(shape), passages: [...passages.values()] }, { keep });
+  const words = wRows.map((r) => ({ id: r.question_id, examId: r.exam_id, label: r.label, no: r.ord, stem: r.stem, answer: r.word }));
+  return matchDuplicates(sections, { questions: qRows.map(shape), passages: [...passages.values()], words }, { keep });
 }
 
 /** 题库文件、Word 解析出来的那种形状（sections[].questions[]，order / questionType / passageText）去掉重复的题。 */

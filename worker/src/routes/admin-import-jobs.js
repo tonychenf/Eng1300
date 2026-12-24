@@ -4,7 +4,7 @@
 //   PUT    /jobs/:id/pages/:no           传一页（浏览器压好的 JPEG data URL）→ 放进 KV 排队，D1 只记键；
 //                                         或者 Word / Excel 读出来的一段文字（{ text, source }）→ 直接"已识别"，不走读图模型
 //   DELETE /jobs/:id/pages/:no           上传中删一页
-//   POST   /jobs/:id/start               开始识别（带预估花费；本月到上限要明说继续）
+//   POST   /jobs/:id/start               开始识别（带预估花费；本月到上限要明说继续；words 说单词表怎么办：both / only / off）
 //   GET    /jobs、/jobs/:id              列表、进度 + 草稿 + 可疑处
 //   PATCH  /jobs/:id/questions/:qid      核对时改题（记下改了哪些字段）
 //   POST   /jobs/:id/questions/marks     标记删除 / 撤销（{ ids, deleted }，可以一次好几道）：入库时才真的删掉标记的题
@@ -23,10 +23,11 @@ import { budgetStatus } from '../lib/ai-budget.js';
 import { auditStmt } from '../lib/audit.js';
 import { planGroupImport } from '../import/group-import.js';
 import { checkDraft } from '../lib/import-checks.js';
-import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel } from '../lib/import-queue.js';
+import { IMPORT_LIMITS, imageKey, subjectTypes, pieceLabel, planNow } from '../lib/import-queue.js';
 import { fillOptionsFromSource } from '../lib/import-options.js';
 import { settleChoiceTypes } from '../lib/import-choice.js';
 import { findDuplicates } from '../lib/bank-dup.js';
+import { WORDS_MODES, isListedWord } from '../lib/import-words.js';
 
 export const importJobsRouter = new Hono();
 
@@ -97,7 +98,7 @@ function withoutQuestions(draft, drop) {
 /** 查重、入库按它：去掉标记删除的。excluded：题库里已经有的（查重排除的），入库时一起去掉。 */
 const effectiveDraft = (draft, excluded = new Set()) => withoutQuestions(draft, new Set([...markedOf(draft), ...excluded]));
 
-const NO_DUPS = { duplicates: [], excluded: new Set(), flags: [] };
+const NO_DUPS = { duplicates: [], excluded: new Set(), flags: [], wordsElsewhere: 0 };
 /**
  * 题库里、这份资料前面已经有的题（2026-12-22，用户："如果发现题目和答案都一样的话，把这道题排除掉，不再加入题库"）。
  * 每次打开、入库时现查，不存结果：题改了、题库里那道停用了、别的资料先入库了，都会变。标记删除的题先去掉再比。
@@ -278,8 +279,11 @@ importJobsRouter.post('/jobs/:id/start', async (c) => {
   const gap = pages.findIndex((p, i) => p.page_no !== i + 1);
   if (gap >= 0) return bad(c, 422, 'page_gap', `第 ${gap + 1} 张照片没传上来，请重新传`);
   const body = await c.req.json().catch(() => ({}));
+  // 单词表怎么办（lib/import-words.js）。不传就是不认，和以前一样整份交给 AI
+  if (body.words !== undefined && !WORDS_MODES.includes(body.words)) return bad(c, 400, 'invalid_request', `words 只能是 ${WORDS_MODES.join(' / ')}`);
   const budget = await budgetStatus(db);
-  if (budget.over && body.confirmOverBudget !== true) {
+  const free = body.words === 'only' && pages.every((p) => p.status === '已识别');   // 只要单词、没有照片：一分钱不花，不用管上限
+  if (budget.over && !free && body.confirmOverBudget !== true) {
     return bad(c, 409, 'over_budget', `本月 AI 花费已到上限（已花 ${budget.spent} 元 / 上限 ${budget.budget} 元），确认继续才会开始识别`, { budget });
   }
   const est = Number.isFinite(Number(body.estimateYuan)) ? Number(body.estimateYuan) : null;
@@ -289,9 +293,11 @@ importJobsRouter.post('/jobs/:id/start', async (c) => {
   const r = await db.batch([
     db.prepare(`UPDATE import_jobs SET status = ?, est_cost_yuan = ?, page_count = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '上传中'`)
       .bind(next, est, pages.length, job.job_id),
-    auditStmt(db, { actorId: me.id, action: budget.over ? 'import_job.start_over_budget' : 'import_job.start', subjectId: job.subject_id, target: job.job_id, after: { pages: pages.length, estimateYuan: est } }),
+    auditStmt(db, { actorId: me.id, action: budget.over ? 'import_job.start_over_budget' : 'import_job.start', subjectId: job.subject_id, target: job.job_id, after: { pages: pages.length, estimateYuan: est, words: body.words } }),
+    ...(body.words ? [db.prepare('INSERT OR REPLACE INTO import_job_words (job_id, mode) VALUES (?, ?)').bind(job.job_id, body.words)] : []),
   ]);
   if (!r[0].meta.changes) return bad(c, 409, 'not_uploading', '任务的状态刚变过，刷新再看');
+  if (body.words === 'only' && next === '识别中') return c.json({ ok: true, status: await planNow(c.env, job.job_id), pages: pages.length });
   return c.json({ ok: true, status: next, pages: pages.length });
 });
 
@@ -340,9 +346,11 @@ importJobsRouter.get('/jobs/:id', async (c) => {
       quick: p.issues_json ? JSON.parse(p.issues_json).quick || [] : [],
       source: sourceOf(p),
     })),
-    draft: job.draft ? { sections: job.draft.sections, edited: job.draft.edited || {}, deleted: [...markedOf(job.draft)] } : null,
+    draft: job.draft ? { sections: job.draft.sections, edited: job.draft.edited || {}, deleted: [...markedOf(job.draft)],
+      wordsRepeated: job.draft.wordsRepeated || 0 } : null,
     // 题库里已经有的、这份资料里重复的：kept 是人说了还是要加的，其余的入库时不加
     duplicates: dups.duplicates,
+    wordsElsewhere: dups.wordsElsewhere,
     types,
     issues,
     pendingIssues: issues.filter((i) => !i.resolved).length,
@@ -595,6 +603,13 @@ export function draftToGroupFile(job, types) {
       passageText: s.passage || null,
       questions: s.questions.map((q, qi) => {
         const t = typeMap[q.questionType] || {};
+        if (isListedWord(s, q)) {
+          // 单词表里认出来的：答案就是那个词，不用 AI 出。照样「待核」，核答案页一下全部确认
+          return {
+            order: q.no ?? qi + 1, questionType: q.questionType, stem: q.stem, answer: q.answer, answerState: '待核', answerSource: 'OFFICIAL',
+            items: [{ ord: 1, kind: 'BLANK', answer: q.answer }], knowledgePoints: ['单词拼写'],
+          };
+        }
         // 选择题答案落在 answer 上；按采分点批的题由出答案那一步拆采分点；其余（拼写、填空）给一个空让出答案那一步填
         const items = t.widget === 'choice' || t.strategy === 'AI_SCORE_POINTS' ? [] : [{ ord: 1, kind: 'BLANK' }];
         return {
@@ -681,7 +696,9 @@ importJobsRouter.post('/jobs/:id/commit', async (c) => {
   await db.prepare(`UPDATE import_jobs SET status = '已入库', exam_id = ?, updated_at = datetime('now') WHERE job_id = ? AND status = '待核对'`)
     .bind(groupId, job.job_id).run();
   const withAnswer = all.filter((q) => q.answer).length;
-  return c.json({ ok: true, examId: groupId, questions: k, deleted: dropped, duplicates: same, withMaterialAnswer: withAnswer, summary: plan.summary });
+  const words = job.draft.sections.reduce((sum, s) => sum + s.questions.filter((q) => isListedWord(s, q)).length, 0);
+  // toAnswer 是还要 AI 出答案的：全是单词就是 0，页面不用再去叫 AI
+  return c.json({ ok: true, examId: groupId, questions: k, deleted: dropped, duplicates: same, withMaterialAnswer: withAnswer, words, toAnswer: k - words, summary: plan.summary });
 });
 
 importJobsRouter.post('/jobs/:id/abandon', async (c) => {

@@ -8,6 +8,9 @@ export function remember(page, value) {
 export function recall(page) {
   try { return JSON.parse(localStorage.getItem(KEY + page) || 'null'); } catch { return null; }
 }
+export function forget(page) {
+  try { localStorage.removeItem(KEY + page); } catch { /* 存不了的地方本来就没有 */ }
+}
 
 /** 把列表里那一项滚到屏幕中间；本来就整个在屏幕里的不动。找不到（被删了、筛掉了）也不动。 */
 export function scrollToItem(selector) {
