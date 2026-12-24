@@ -49,7 +49,7 @@ export function TrendLine({ trend }) {
   if (pts.length < 2) return <p className="small muted">至少两次模考才能看出趋势。</p>;
 
   // viewBox 收窄到 360：手机上几乎 1:1，字号不会被缩没
-  const W = 360, H = 170, padL = 32, padR = 14, padT = 24, padB = 26;
+  const W = 360, H = 170, padL = 40, padR = 14, padT = 24, padB = 26;
   const inset = 14;
   const max = 100;
   const x = (i) => padL + inset + (W - padL - padR - inset * 2) *

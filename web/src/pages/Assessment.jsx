@@ -79,7 +79,7 @@ export default function Assessment() {
             <div className="small muted">{unit === '%' ? '按最近几次的得分率推算' : '统计模型预测'}</div>
             <div className="score-big">
               {data.statistical.low}{unit === '%' ? '%' : ''} – {data.statistical.high}
-              <span className="small muted" style={{ fontWeight: 400 }}>{unit === '%' ? '%' : ' 分'}</span>
+              {unit === '%' ? '%' : <span className="small muted" style={{ fontWeight: 400 }}> 分</span>}
             </div>
             <p className="tiny muted" style={{ marginBottom: 0 }}>
               点估计 {data.statistical.predicted}{unit}，基于最近 {data.examCount} 次模考按时间衰减加权。
