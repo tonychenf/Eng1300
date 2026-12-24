@@ -84,6 +84,8 @@ check "资料答案就一个字母：还是单选" "$(old 7)" "single:B:待核:A
 exec_sql "DELETE FROM subject_question_types WHERE type_code = 'multi_choice' AND subject_id = (SELECT subject_id FROM subjects WHERE code = 'pubeng');
           UPDATE questions SET question_type = 'single_choice', answer = 'AB' WHERE question_id = 'old-1';"
 migrate migrations/0026_multi_choice.sql
+# 后来加的迁移也要跑：服务起来之后用的是现在这一版代码（少了 0027 的表，导入的 cron 当场报没有这张表）
+for m in migrations/*.sql; do [[ "$m" > "migrations/0026_multi_choice.sql" ]] && migrate "$m"; done
 check "再部署一次：管理员删掉的多选题型不插回来，改过的题不再改" \
   "$(one "SELECT COUNT(*) FROM subject_question_types t JOIN subjects s ON s.subject_id = t.subject_id WHERE s.code = 'pubeng' AND type_code = 'multi_choice';")/$(old 1)" "0/single:AB:已确认:AI"
 exec_sql "UPDATE questions SET question_type = 'multi_choice', answer = 'ABD' WHERE question_id = 'old-1';
