@@ -15,6 +15,7 @@ import { ocrBenchRouter } from './routes/admin-ocr-bench.js';
 import { importJobsRouter } from './routes/admin-import-jobs.js';
 import { answersRouter } from './routes/admin-answers.js';
 import { kpRouter } from './routes/admin-kp.js';
+import { papersRouter } from './routes/admin-papers.js';
 import { processImportTick } from './lib/import-queue.js';
 import { adminGrantsRouter } from './routes/admin-grants.js';
 import { adminPackRouter } from './routes/admin-pack.js';
@@ -399,6 +400,7 @@ admin.put('/settings/:key', async (c) => {
 admin.route('/', adminGrantsRouter);
 admin.route('/', adminPackRouter);
 admin.route('/', adminSetupRouter);   // 改进阶段 2：课程、组卷模板、上线清单、一键发布开通、花费
+admin.route('/', papersRouter);         // 组卷：老师从题库里挑题出卷（/api/admin/papers…）
 admin.route('/subjects', adminSubjectsRouter);
 admin.route('/subjects', kpRouter);   // 第三期 F：考点整理（/subjects/:id/knowledge-points…）
 admin.route('/bank', bankRouter);

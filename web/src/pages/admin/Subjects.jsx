@@ -81,9 +81,9 @@ export default function Subjects() {
               </p>
               {lists[s.code] ? (
                 <p className="tiny" data-testid="checklist-summary">
-                  <span className={`badge ${lists[s.code].state === 'ready' ? 'ok' : lists[s.code].state === 'practice_only' ? 'warn' : 'gray'}`}
+                  <span className={`badge ${lists[s.code].state === 'ready' ? 'ok' : lists[s.code].state === 'template_issue' ? 'warn' : 'gray'}`}
                     style={{ marginRight: 6 }}>
-                    {{ ready: '已就绪', practice_only: '能练习', not_usable: '还不能用' }[lists[s.code].state]}
+                    {{ ready: '已就绪', template_issue: '模板要改', not_usable: '还不能用' }[lists[s.code].state]}
                   </span>
                   {lists[s.code].summary.replace(`${s.name}：`, '')}
                 </p>

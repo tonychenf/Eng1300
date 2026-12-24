@@ -37,6 +37,7 @@ export default function Assessment() {
       const r = await post('/ai/assessment', {
         courseCode,
         statPredicted: data?.statistical?.predicted ?? null,
+        statUnit: data?.statistical?.unit ?? 'score',
       });
       setAi(r.ai);
     } catch (e) {
@@ -48,6 +49,8 @@ export default function Assessment() {
   if (!data) return <Loading />;
 
   const tierCount = data.tierCount || {};
+  // 自己组的卷每张都不一样，预测给百分比；按真题结构考过两次以上的照旧给分数
+  const unit = data.statistical?.unit === 'percent' ? '%' : ' 分';
 
   return (
     <>
@@ -73,13 +76,13 @@ export default function Assessment() {
       ) : (
         <>
           <div className="card card-pad" style={{ marginBottom: 16 }}>
-            <div className="small muted">统计模型预测</div>
+            <div className="small muted">{unit === '%' ? '按最近几次的得分率推算' : '统计模型预测'}</div>
             <div className="score-big">
-              {data.statistical.low} – {data.statistical.high}
-              <span className="small muted" style={{ fontWeight: 400 }}> 分</span>
+              {data.statistical.low}{unit === '%' ? '%' : ''} – {data.statistical.high}
+              {unit === '%' ? '%' : <span className="small muted" style={{ fontWeight: 400 }}> 分</span>}
             </div>
             <p className="tiny muted" style={{ marginBottom: 0 }}>
-              点估计 {data.statistical.predicted} 分，基于最近 {data.examCount} 次模考按时间衰减加权。
+              点估计 {data.statistical.predicted}{unit}，基于最近 {data.examCount} 次模考按时间衰减加权。
             </p>
           </div>
 
@@ -92,7 +95,7 @@ export default function Assessment() {
       )}
 
       <div className="card card-pad" style={{ marginBottom: 16 }}>
-        <h2 style={{ fontSize: 16, marginBottom: 4 }}>历次模考总分</h2>
+        <h2 style={{ fontSize: 16, marginBottom: 4 }}>历次模考得分率</h2>
         <TrendLine trend={data.trend} />
       </div>
 

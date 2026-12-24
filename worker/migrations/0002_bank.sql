@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS courses (
   time_limit_minutes INTEGER NOT NULL DEFAULT 150,
   total_score REAL NOT NULL DEFAULT 100,
   -- 改进阶段 2：组卷模板的版本号。后台保存模板时用它做写入守卫（两人同时改，后到的 409）
-  template_version INTEGER NOT NULL DEFAULT 0
+  template_version INTEGER NOT NULL DEFAULT 0,
+  -- 按真题结构考的计分方式：PERCENT = 模板不设分值、按答对的百分比算；空或 SCORE = 按分值（各部分合计要等于满分）
+  exam_score_mode TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_courses_subject ON courses(subject_id);
 

@@ -594,6 +594,16 @@ importRouter.delete('/exams/:examId', async (c) => {
       { attempts: used.attempts, wrongItems: used.wrong, wordProgress: used.words });
   }
 
+  // 老师出的卷子里用着这一章的题（迁移 0028）：不替人改卷子，说清是哪几张，去掉之后再删
+  const { results: inPapers } = await db.prepare(
+    `SELECT DISTINCT p.title FROM papers p JOIN paper_units u ON u.paper_id = p.paper_id
+      WHERE u.section_id IN (SELECT section_id FROM sections WHERE exam_id = ?) ORDER BY p.title LIMIT 20`
+  ).bind(examId).all();
+  if (inPapers.length) {
+    return bad(c, 409, 'in_papers', `${name}的题用在卷子里：${inPapers.map((x) => `「${x.title}」`).join('、')}。先到「组卷」把它们从卷子里去掉，再删。`,
+      { papers: inPapers.map((x) => x.title) });
+  }
+
   const res = await db.batch([
     db.prepare(`DELETE FROM question_items WHERE question_id IN (${ofGroup})`).bind(examId),
     // 第三期 D：核答案的疑点（排在删题目之前：它引用题目）。加在这里会让后面各句的下标往后挪一位，

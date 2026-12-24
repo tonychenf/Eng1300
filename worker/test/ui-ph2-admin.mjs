@@ -132,6 +132,9 @@ try {
     await page.click('[data-testid="draft-go"]');
     const rows = page.locator('[data-testid="template-row"]');
     check(`${label}｜草稿 ${tplItems.length} 个部分`, await shows(rows.first()) ? await rows.count() : 0, tplItems.length);
+    // 2026-12-24 起分值选填：默认按答对的百分比算，没有"每题几分"的格子、不核对满分
+    check(`${label}｜默认不用填分值`, `${await page.locator('[data-testid="score-input"]').count()}/${await page.locator('[data-testid="template-total"]').count()}`, '0/0');
+    await page.click('text=我来填每题几分');
     check(`${label}｜分值没填时合计标红`, await page.locator('[data-testid="template-total"].bad').count(), 1);
     const scores = page.locator('[data-testid="score-input"]');
     for (let k = 0; k < tplItems.length; k++) await scores.nth(k).fill(String(tplItems[k].scorePerQuestion));

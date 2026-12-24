@@ -62,7 +62,7 @@ adminSetupRouter.patch('/courses/:code', async (c) => {
   return c.json({
     course: { courseCode: code, totalScore: next.total_score, timeLimitMinutes: next.time_limit_minutes },
     // 只影响以后组的卷；模板总分对不上时页面提示去改模板
-    templateMismatch: t?.n && cents(total) !== cents(next.total_score) ? { total, expected: next.total_score } : null,
+    templateMismatch: t?.n && course.exam_score_mode !== 'PERCENT' && cents(total) !== cents(next.total_score) ? { total, expected: next.total_score } : null,
   });
 });
 
@@ -91,6 +91,7 @@ async function templateView(db, subject, course) {
     subject: { subjectId: subject.subject_id, code: subject.code, name: subject.name },
     course: { courseCode: course.course_code, totalScore: course.total_score, timeLimitMinutes: course.time_limit_minutes },
     version: course.template_version,
+    scoreMode: course.exam_score_mode === 'PERCENT' ? 'PERCENT' : 'SCORE',
     items: rows,
     total,
     expected: course.total_score,
@@ -113,7 +114,7 @@ adminSetupRouter.get('/subjects/:id/template', async (c) => {
  * 校验页面提交的模板。返回 { rows, problems }。问题一条一条说清楚是第几行、什么不对。
  * 每一行最后再过一遍组卷时的 toTemplateItem：两边各有一套"什么算合法"的话，迟早这里放行、组卷时抛错。
  */
-function checkTemplate(items, { course, typeCodes, sectionTypes }) {
+function checkTemplate(items, { course, typeCodes, sectionTypes, percent = false }) {
   const problems = [];
   if (!Array.isArray(items) || !items.length) return { rows: [], problems: ['模板至少要有一个部分'] };
   if (items.length > 30) problems.push(`最多 30 个部分，收到 ${items.length} 个`);
@@ -141,7 +142,8 @@ function checkTemplate(items, { course, typeCodes, sectionTypes }) {
     if (pickUnit === 'SECTION' && keys[0] !== 'sectionTypes') problems.push(`${at}选了整篇抽，就只能按大题类别筛`);
     const count = Number(it?.questionCount);
     if (!Number.isInteger(count) || count < 1 || count > 200) problems.push(`${at}的题数要是 1–200 的整数`);
-    const score = Number(it?.scorePerQuestion);
+    // 不设分值（用户 2026-12-24："分值变成选填，用答对的百分比来计算就好了"）：每题记 1，合计也就不用等于满分
+    const score = percent ? 1 : Number(it?.scorePerQuestion);
     if (!(score > 0) || !Number.isInteger(score * 2)) problems.push(`${at}的每题分值要是 0.5 的倍数且大于 0`);
     const row = {
       course_code: course.course_code, ord: i + 1, label, filter: JSON.stringify(f),
@@ -152,7 +154,7 @@ function checkTemplate(items, { course, typeCodes, sectionTypes }) {
     }
     return row;
   });
-  if (!problems.length) {
+  if (!problems.length && !percent) {
     const total = rows.reduce((n, r) => n + cents(r.question_count * r.score_per_question), 0);
     const expected = cents(course.total_score);
     if (total !== expected) {
@@ -179,8 +181,10 @@ adminSetupRouter.put('/subjects/:id/template', async (c) => {
     db.prepare('SELECT DISTINCT section_type FROM questions WHERE course_code = ?').bind(course.course_code),
     db.prepare('SELECT * FROM exam_template_items WHERE course_code = ? ORDER BY ord').bind(course.course_code),
   ]);
+  // 不带 scoreMode 的按分值算：改版之前的页面还开着的话，照原来的规矩校验
+  const percent = body.scoreMode === 'PERCENT';
   const { rows, problems } = checkTemplate(body.items, {
-    course,
+    course, percent,
     typeCodes: new Set(types.results.map((t) => t.type_code)),
     sectionTypes: new Set(secs.results.map((s) => s.section_type)),
   });
@@ -205,8 +209,8 @@ adminSetupRouter.put('/subjects/:id/template', async (c) => {
      SELECT ?, 'template.update', ?, ?, ?, ? WHERE ${guard}`
   ).bind(me.id, subject.subject_id, course.course_code, JSON.stringify(before.results), JSON.stringify(rows), ...gb));
   st.push(db.prepare(
-    'UPDATE courses SET template_version = template_version + 1 WHERE course_code = ? AND template_version = ?'
-  ).bind(course.course_code, version));
+    'UPDATE courses SET template_version = template_version + 1, exam_score_mode = ? WHERE course_code = ? AND template_version = ?'
+  ).bind(percent ? 'PERCENT' : 'SCORE', course.course_code, version));
   if (!lastWriteLanded(await db.batch(st))) {
     return bad(c, 409, 'template_changed', '模板刚被改过，请刷新后再改');
   }
@@ -310,19 +314,22 @@ async function checklistFor(db, subject) {
     publishedQuestions: n(published),
     templateItems: n(tpl),
     templateTotal: tplTotal,
-    templateOk: n(tpl) > 0 && cents(tplTotal) === cents(course.total_score),
+    templatePercent: course.exam_score_mode === 'PERCENT',
+    templateOk: n(tpl) > 0 && (course.exam_score_mode === 'PERCENT' || cents(tplTotal) === cents(course.total_score)),
     examReady: Boolean(readiness?.ready),
     examShortages: short,
     students: n(students),
   };
-  const state = !items.publishedQuestions ? 'not_usable' : (items.examReady && items.templateOk ? 'ready' : 'practice_only');
+  // 2026-12-24 起不配组卷模板也能模考（学员自己组卷、老师出的卷子），模板只管「按真题结构」那一种。
+  // 所以没配模板的也算就绪；配了、却组不出卷来的单说（template_issue）——学员会在组卷页看到一个点不了的选项
+  const state = !items.publishedQuestions ? 'not_usable'
+    : (!items.templateItems || (items.examReady && items.templateOk) ? 'ready' : 'template_issue');
   const bits = [];
   if (!items.groups) bits.push('还没有传题');
   if (items.pendingAnswers) bits.push(`还差 ${items.pendingAnswers} 道题待确认`);
   if (items.unpublishedGroups) bits.push(`${items.unpublishedGroups} 个内容组未发布`);
-  if (!items.templateItems) bits.push('还没配组卷模板');
-  else if (!items.templateOk) bits.push(`组卷模板加起来 ${tplTotal} 分，和满分 ${course.total_score} 对不上`);
-  else if (!items.examReady) bits.push(`模考暂时组不出卷${short.length ? `（${short.join('、')}）` : ''}`);
+  if (items.templateItems && !items.templateOk) bits.push(`组卷模板加起来 ${tplTotal} 分，和满分 ${course.total_score} 对不上`);
+  else if (items.templateItems && !items.examReady) bits.push(`按真题结构暂时组不出卷${short.length ? `（${short.join('、')}）` : ''}`);
   bits.push(`${items.students} 名学员已开通`);
   return { ...base, state, items, summary: `${subject.name}：${bits.join(' · ')}` };
 }

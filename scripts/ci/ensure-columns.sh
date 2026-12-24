@@ -130,6 +130,12 @@ SPECS=(
   "ai_usage_logs|user_id|INTEGER"
   "ai_usage_logs|cost_yuan|REAL"
   "attempts|section_meta|TEXT"
+  # 组卷改版（2026-12-24，迁移 0028）：空 = 改版之前的卷 / 按分值算，不回填
+  "attempts|paper_kind|TEXT"
+  "attempts|score_mode|TEXT"
+  "attempts|paper_id|TEXT"
+  "attempts|paper_title|TEXT"
+  "courses|exam_score_mode|TEXT"
   # 改进阶段 2 第三期（AI 拆题导入）：出自第几页、核对时改过哪些字段。别的来源的题空着，不回填
   "questions|source_page|INTEGER"
   "questions|edited_fields|TEXT"

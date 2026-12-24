@@ -3,6 +3,7 @@ import { shapeContentGroup } from '../lib/content-group.js';
 import { masteryTier } from '../lib/mastery.js';
 import { loadPacksForCourses } from '../lib/subject-pack.js';
 import { wrongItemVisibleSql } from '../lib/pickable.js';
+import { examRateSql } from '../lib/section-scores.js';
 
 export const adminStatsRouter = new Hono();
 
@@ -15,10 +16,12 @@ adminStatsRouter.get('/students', async (c) => {
     `SELECT u.id, u.username, u.disabled, u.last_login_at,
             (SELECT COUNT(*) FROM attempts a
               WHERE a.user_id = u.id AND a.mode = 'EXAM' AND a.status = '已交卷') AS exam_count,
-            (SELECT ROUND(AVG(a.objective_score), 1) FROM attempts a
-              WHERE a.user_id = u.id AND a.mode = 'EXAM' AND a.status = '已交卷') AS avg_objective,
-            (SELECT MAX(a.objective_score) FROM attempts a
-              WHERE a.user_id = u.id AND a.mode = 'EXAM' AND a.status = '已交卷') AS best_objective,
+            -- 得分率（0–100）：有按分值的卷、有按百分比的卷，满分也不一样，分数平均不到一起。
+            -- 以前平均的是客观题得分，英语满分 70、生化 50，一个人学两科时那个数没有意义
+            (SELECT ROUND(AVG(${examRateSql('a')}) * 100, 1) FROM attempts a
+              WHERE a.user_id = u.id AND a.mode = 'EXAM' AND a.status = '已交卷') AS avg_rate,
+            (SELECT ROUND(MAX(${examRateSql('a')}) * 100, 1) FROM attempts a
+              WHERE a.user_id = u.id AND a.mode = 'EXAM' AND a.status = '已交卷') AS best_rate,
             (SELECT COUNT(*) FROM attempts a
               WHERE a.user_id = u.id AND a.mode = 'PRACTICE') AS practice_count,
             (SELECT COUNT(*) FROM answer_records r
@@ -76,7 +79,8 @@ adminStatsRouter.get('/students/:id', async (c) => {
 
   const { results: attempts } = await c.env.DB.prepare(
     `SELECT attempt_id, mode, status, objective_score, total_score, started_at, submitted_at,
-            duration_seconds, practice_stage
+            duration_seconds, practice_stage, paper_title,
+            CASE WHEN mode = 'EXAM' THEN ROUND(${examRateSql('attempts')} * 100, 1) END AS rate
        FROM attempts WHERE user_id = ? ORDER BY started_at DESC LIMIT 20`
   ).bind(id).all();
 

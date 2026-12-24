@@ -1,4 +1,5 @@
 import { RichText } from './rich-text.jsx';
+import { pct } from '../lib/score.js';
 import { answerLetters, letterOf as optionLetter, toggleLetter } from '../../../worker/src/lib/choice.js';
 // 题目渲染。作答页与成绩报告共用，靠 review 开关切换只读与可作答。
 
@@ -168,18 +169,18 @@ function Verdict({ q, pendingLabel = '待批改' }) {
   if (q.isCorrect === null || q.isCorrect === undefined) {
     // 英语作文批完 is_correct 仍是 NULL（作文不分对错），以前批完了还显示"待批改"
     if (q.aiJudged && q.score !== null && q.score !== undefined) {
-      return <span className="badge info" style={{ marginTop: 6 }}>AI 批改 {q.score} 分</span>;
+      return <span className="badge info" style={{ marginTop: 6 }}>AI 批改 {q.percent ? `得分率 ${pct(q.score / q.points)}` : `${q.score} 分`}</span>;
     }
     return <span className="badge gray" style={{ marginTop: 6 }}>{pendingLabel}</span>;
   }
   // 练习不计分（score 是 0），只写"答对"；以前显示"答对 +0"
-  if (q.isCorrect === 1) return <span className="badge ok" style={{ marginTop: 6 }}>答对{q.score ? ` +${q.score}` : ''}</span>;
+  if (q.isCorrect === 1) return <span className="badge ok" style={{ marginTop: 6 }}>答对{q.score && !q.percent ? ` +${q.score}` : ''}</span>;
   // 部分分（§6.4.5）：答错但拿到分的题，只写"答错"会让学生以为这题 0 分。
   // 学科不给部分分时 scoreRate 只会是 0 或 1，这一支走不到。
   if (q.scoreRate > 0 && q.scoreRate < 1) {
     return (
       <span className="row" style={{ marginTop: 6, gap: 6 }}>
-        <span className="badge warn">部分得分 +{q.score}</span>
+        <span className="badge warn">{q.percent ? '答对一部分' : `部分得分 +${q.score}`}</span>
         <span className="tiny muted">得分率 {Math.round(q.scoreRate * 100)}%</span>
       </span>
     );
@@ -398,7 +399,7 @@ function Essay({ q, value, onChange, review }) {
         </div>
         <p className="tiny muted">
           {q.aiJudged
-            ? `AI 已批改，得 ${q.score ?? 0} 分。`
+            ? `AI 已批改，${q.percent ? `得分率 ${pct((q.score ?? 0) / q.points)}` : `得 ${q.score ?? 0} 分`}。`
             : '作文由 AI 批改：在成绩报告页点「批改作文」，批完计入总分。'}
         </p>
       </>

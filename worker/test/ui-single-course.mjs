@@ -37,11 +37,12 @@ try {
 
     // 模考设置页
     await page.goto(`${BASE}/app/english/exam/new`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('text=难度倾向', { timeout: 15000 });
+    await page.waitForSelector('[data-testid="exam-start"]', { timeout: 15000 });
     check(`${label}｜模考页没有课程下拉框`, await page.locator('select#course').count(), 0);
     const examText = await page.locator('body').innerText();
-    check(`${label}｜模考页仍标出课程名`, /英语/.test(examText), true);
-    check(`${label}｜模考页标出可用题数`, /可用\s*\d+\s*题/.test(examText), true);
+    // 2026-12-24 组卷改版：默认就配好了题，按钮上写着几题
+    check(`${label}｜模考页标出可用题数`, /全部题目（\d+ 道）/.test(examText), true);
+    check(`${label}｜什么都不填就能开考`, /^开始考试（\d+ 题）$/.test((await page.locator('[data-testid="exam-start"]').innerText()).trim()), true);
 
     // 练习设置页
     await page.goto(`${BASE}/app/english/practice/new`, { waitUntil: 'networkidle' });
@@ -56,7 +57,7 @@ try {
     await page.goto(`${BASE}/app/english`, { waitUntil: 'networkidle' });
     // 锚在课程卡片自己的字上。"模拟考试"在导航栏里也有，手机上导航是收起来的，
     // 等它可见会一直等不到——那测的是导航不是首页。
-    await page.waitForSelector('text=可用真题', { timeout: 15000 });
+    await page.waitForSelector('text=卷子和资料', { timeout: 15000 });
     check(`${label}｜首页不再写"选择课程"`,
       /选择课程/.test(await page.locator('body').innerText()), false);
 
@@ -82,14 +83,14 @@ try {
       await page.goto(`${BASE}/app/english/exam/new`, { waitUntil: 'networkidle' });
       // 两种结局都要等得到：页面正常出来，或者被踢回登录页
       await Promise.race([
-        page.waitForSelector('text=难度倾向', { timeout: 15000 }),
+        page.waitForSelector('[data-testid="exam-start"]', { timeout: 15000 }),
         page.waitForURL(/\/login/, { timeout: 15000 }),
       ]).catch(() => {});
       check('PC｜改完密码仍在登录状态（没被踢回登录页）',
         new URL(page.url()).pathname, '/app/english/exam/new');
       // 题数是接口给的：拿得到说明页面手里的令牌是新的那个
       check('PC｜改完密码后接口照常可用（页面拿到了题数）',
-        /可用\s*\d+\s*题/.test(await page.locator('body').innerText()), true);
+        /全部题目（\d+ 道）/.test(await page.locator('body').innerText()), true);
     }
 
     await ctx.close();

@@ -6,7 +6,7 @@ import { gradeEssay, gradeScorePoints, withPointReasons, analyzeWrong, assessAbi
 import { gradeQuestion } from '../lib/grade.js';
 import { loadItemRows } from '../lib/question-items.js';
 import { answerKey, answerText } from '../lib/answer-key.js';
-import { sectionScoresFromDb } from '../lib/section-scores.js';
+import { sectionScoresFromDb, examRateSql, rateOfSections } from '../lib/section-scores.js';
 import { budgetStatus } from '../lib/ai-budget.js';
 import { loadAssetRows } from '../lib/stem-assets.js';
 import { mapLimit } from '../lib/ai.js';
@@ -20,6 +20,9 @@ const WRONG_ANALYZE_CONCURRENCY = 5;
 // 采分点式主观题批改的并发上限。一张生化卷 9 道，3 路约 3 轮、十几秒；
 // 和错题分析是先后跑的，同时在外的请求不超过 5 个（Workers 同时只开 6 个连接）。
 const SUBJECTIVE_CONCURRENCY = 3;
+// 一次调用最多批几道主观题（作文 + 名词解释、问答），剩下的页面接着调
+const SUBJECTIVE_PER_RUN = 12;
+const WRONG_PER_RUN = 20;
 
 export const studyRouter = new Hono();
 studyRouter.use('/wrongbook/*', requireAuth);
@@ -180,8 +183,10 @@ async function analyzeWrongRows(c, pack, where, binds) {
        LEFT JOIN answer_records r ON r.question_id = w.question_id AND r.attempt_id = w.last_attempt_id
       WHERE ${where} AND w.ai_status != '已生成'
         AND ${wrongItemVisibleSql('w')}
-      LIMIT 20`
+      LIMIT ${WRONG_PER_RUN + 1}`
   ).bind(...binds).all();
+  // 多取一条只为知道后面还有没有：没有这一句，错了三十道的卷只分析前 20 道，剩下的没有人说
+  if (pending.length > WRONG_PER_RUN) { pending.length = WRONG_PER_RUN; out.remaining = 1; }
 
   // 题目资源一次读好：喂 AI 前要把 ![key] 换成 [图：alt]，逐题读库就是 20 次往返。
   const assetsByQuestion = await loadAssetRows(c.env.DB, pending.map((w) => w.question_id));
@@ -290,39 +295,63 @@ studyRouter.post('/ai/attempts/:id/run', async (c) => {
   const pointRows = aiRows.filter((row) => strategyOf(row) === 'AI_SCORE_POINTS');
   const unwired = aiRows.filter((row) => !['AI_DIMENSION', 'AI_SCORE_POINTS'].includes(strategyOf(row)));
 
+  // 一次调用最多批 SUBJECTIVE_PER_RUN 道，剩下的在 remaining 里说清楚，页面接着调到批完：自己组卷之后一张卷
+  // 可以有 30 道主观题，一口气批会撞上免费档一次调用的子请求上限，后面的全报错。真题结构的卷 9 道，一次就完。
+  let quota = SUBJECTIVE_PER_RUN;
+  let left = 0;
+
   // 1) 作文（维度加权）
-  for (const e of essays) {
-    if (e.ai_judged) { result.essay = { status: 'already' }; continue; }
-    if (!String(e.user_answer || '').trim()) {
-      // 没写就是 0 分，不必花 AI 的钱
-      await c.env.DB.prepare(
-        `UPDATE answer_records SET is_correct = 0, score = 0, ai_judged = 1,
-                ai_score = 0, ai_comment = '未作答'
-          WHERE attempt_id = ? AND question_id = ?`
-      ).bind(attemptId, e.question_id).run();
-      result.essay = { status: 'blank', total: 0 };
-      continue;
-    }
-    try {
-      const graded = await gradeEssay(c.env, pack, {
-        prompt: e.writing_prompt || e.stem,
-        essay: e.user_answer,
-      });
-      await c.env.DB.prepare(
-        `UPDATE answer_records SET score = ?, ai_score = ?, ai_judged = 1, ai_comment = ?,
-                is_correct = NULL
-          WHERE attempt_id = ? AND question_id = ?`
-      ).bind(graded.total, graded.total, JSON.stringify(graded), attemptId, e.question_id).run();
-      result.essay = { status: 'graded', total: graded.total };
-    } catch (err) {
-      // 带上错误原文：ai_bad_shape 的信息里有模型实际返回的顶层键，
-      // 是把"没读懂模型回复"这类问题查清楚的唯一线索。
-      result.essay = {
-        status: 'failed',
-        error: err.code || String(err),
-        detail: String(err.message || err).slice(0, 300),
-      };
-    }
+  const essayTodo = essays.filter((e) => !e.ai_judged);
+  if (essays.length && !essayTodo.length) result.essay = { status: 'already' };
+  if (essayTodo.length) {
+    const mine = essayTodo.slice(0, quota);
+    quota -= mine.length;
+    left += essayTodo.length - mine.length;
+    // 作文的评分标准有自己的满分（英语 30 分）；这道题在本卷值几分由卷子说了算（§6.4.7）。
+    // 真题结构的卷正好也是 30 分，原样落库；自己组的卷不设分值（每题 1）或者填了别的分值，要按比例折过去
+    const full = Number(pack.rubric.essay.totalScore);
+    const scoreOf = (e, total) => (Number(e.score_per_question) === full ? total
+      : Math.round((total / full) * Number(e.score_per_question) * 100) / 100);
+    const out = [];
+    await mapLimit(mine, SUBJECTIVE_CONCURRENCY, async (e) => {
+      if (!String(e.user_answer || '').trim()) {
+        // 没写就是 0 分，不必花 AI 的钱
+        await c.env.DB.prepare(
+          `UPDATE answer_records SET is_correct = 0, score = 0, ai_judged = 1,
+                  ai_score = 0, ai_comment = '未作答'
+            WHERE attempt_id = ? AND question_id = ?`
+        ).bind(attemptId, e.question_id).run();
+        out.push({ status: 'blank', total: 0 });
+        return;
+      }
+      try {
+        const graded = await gradeEssay(c.env, pack, {
+          prompt: e.writing_prompt || e.stem,
+          essay: e.user_answer,
+        });
+        const score = scoreOf(e, graded.total);
+        await c.env.DB.prepare(
+          `UPDATE answer_records SET score = ?, ai_score = ?, ai_judged = 1, ai_comment = ?,
+                  is_correct = NULL
+            WHERE attempt_id = ? AND question_id = ?`
+        ).bind(score, graded.total, JSON.stringify(graded), attemptId, e.question_id).run();
+        out.push({ status: 'graded', total: score });
+      } catch (err) {
+        // 带上错误原文：ai_bad_shape 的信息里有模型实际返回的顶层键，
+        // 是把"没读懂模型回复"这类问题查清楚的唯一线索。
+        out.push({
+          status: 'failed',
+          error: err.code || String(err),
+          detail: String(err.message || err).slice(0, 300),
+        });
+      }
+    });
+    // 几篇合成一个结果：有一篇没批出来就算没批完（下次点按钮只重试没批的那几篇）
+    const failed = out.find((x) => x.status === 'failed');
+    const graded = out.filter((x) => x.status === 'graded');
+    result.essay = failed ? { ...failed, failedCount: out.filter((x) => x.status === 'failed').length }
+      : graded.length ? { status: 'graded', total: Math.round(graded.reduce((n, x) => n + x.total, 0) * 100) / 100 }
+        : { status: 'blank', total: 0 };
   }
 
   // 2) 采分点式主观题（名词解释、问答……）：逐题调模型判命中，再走唯一的判分循环算分
@@ -338,10 +367,12 @@ studyRouter.post('/ai/attempts/:id/run', async (c) => {
       sub.failures.push({ questionId: row.question_id, error: 'grading_not_wired',
         detail: `判分策略 ${strategyOf(row)} 还没有接上 AI 批改` });
     }
-    const todo = pointRows.filter((row) => {
+    const all = pointRows.filter((row) => {
       if (row.ai_judged) { sub.already++; return false; }
       return true;
     });
+    const todo = all.slice(0, quota);
+    left += all.length - todo.length;
     const itemsBy = await loadItemRows(c.env.DB, todo.map((row) => row.question_id));
     const assetsBy = await loadAssetRows(c.env.DB, todo.map((row) => row.question_id));
     const writes = [];
@@ -390,8 +421,9 @@ studyRouter.post('/ai/attempts/:id/run', async (c) => {
     result.subjective = sub;
   }
 
-  // 3) 错题分析（这张卷里做错、还没分析过的）
-  result.wrongItems = await analyzeWrongRows(c, pack, 'w.user_id = ? AND w.last_attempt_id = ?', [me.id, attemptId]);
+  // 3) 错题分析（这张卷里做错、还没分析过的）。主观题还没批完时先不做，留给最后一轮——两样挤在一次调用里会超上限
+  if (!left) result.wrongItems = await analyzeWrongRows(c, pack, 'w.user_id = ? AND w.last_attempt_id = ?', [me.id, attemptId]);
+  result.remaining = { subjective: left, wrongItems: result.wrongItems.remaining || 0 };
 
   // 批改完把总分、待批改数和各部分得分补上。各部分得分以前不重算，批完了报告上还写着"待批改"。
   const sectionScores = await sectionScoresFromDb(c.env.DB, attemptId, pack);
@@ -413,17 +445,53 @@ studyRouter.post('/ai/attempts/:id/run', async (c) => {
 
 // ---------------- 能力评估 ----------------
 
+/** 点估计加上下浮动：浮动取历次成绩的标准差，至少 3。 */
+function bandOf(point, values, max = 100) {
+  const mean = values.reduce((a, b) => a + b, 0) / (values.length || 1);
+  const sd = Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / (values.length || 1));
+  const band = Math.max(3, Math.round(sd * 10) / 10);
+  const r1 = (x) => Math.round(x * 10) / 10;
+  return { predicted: r1(point), low: Math.max(0, r1(point - band)), high: Math.min(max, r1(point + band)) };
+}
+
+/** 自己组的卷每张构成都不一样：按最近几次的得分率给百分比；各部分按名字合（「阅读理解（二）」算进「阅读理解」）。 */
+function rateForecast(exams) {
+  const rated = exams.map((e, i) => ({ rate: e.rate, w: DECAY[i] ?? 0 })).filter((x) => x.rate !== null);
+  const den = rated.reduce((n, x) => n + x.w, 0);
+  const point = den ? (rated.reduce((n, x) => n + x.rate * x.w, 0) / den) * 100 : 0;
+  const by = new Map();
+  exams.forEach((e, i) => {
+    for (const s of e.sections) {
+      if (s.pendingAi || !s.maxScore) continue;
+      const name = String(s.sectionType).replace(/（[一二三四五六七八九十]+）$/, '');
+      if (!by.has(name)) by.set(name, { sectionOrd: by.size + 1, sectionType: name, num: 0, den: 0 });
+      const acc = by.get(name);
+      acc.num += (s.score / s.maxScore) * (DECAY[i] ?? 0);
+      acc.den += DECAY[i] ?? 0;
+    }
+  });
+  return { ...bandOf(point, rated.map((x) => x.rate * 100)), unit: 'percent',
+    sections: [...by.values()].map(({ num, den: d, ...s }) => ({ ...s, maxScore: null, predicted: null, rate: d ? num / d : null })) };
+}
+
 studyRouter.get('/assessment', async (c) => {
   const me = c.get('user');
   const courseCode = c.req.query('courseCode');
   if (!courseCode) return c.json({ error: 'invalid_request', message: '缺少 courseCode' }, 400);
 
-  const { results: exams } = await c.env.DB.prepare(
-    `SELECT attempt_id, total_score, objective_score, section_scores, submitted_at
+  const { results: recent } = await c.env.DB.prepare(
+    `SELECT attempt_id, total_score, objective_score, section_scores, submitted_at, paper_kind, score_mode
        FROM attempts
       WHERE user_id = ? AND course_code = ? AND mode = 'EXAM' AND status = '已交卷'
-      ORDER BY submitted_at DESC LIMIT 5`
+      ORDER BY submitted_at DESC, rowid DESC LIMIT 20`
   ).bind(me.id, courseCode).all();
+  for (const e of recent) {
+    e.sections = e.section_scores ? JSON.parse(e.section_scores) : [];
+    e.rate = rateOfSections(e.sections);
+  }
+  const exams = recent.slice(0, 5);
+  // 历次成绩画的是得分率：有按分值的卷、有按百分比的卷，满分也不一样，分数画在一条线上没有意义
+  const trendOf = (list) => list.map((e) => ({ score: e.total_score, rate: e.rate, at: e.submitted_at })).reverse();
 
   const { results: masteryRows } = await c.env.DB.prepare(
     `SELECT m.tag_id, k.name, m.correct_count, m.wrong_count, m.consecutive_correct, m.last_result
@@ -453,16 +521,25 @@ studyRouter.get('/assessment', async (c) => {
       message: `再完成 ${2 - exams.length} 次模考即可生成预测`,
       examCount: exams.length,
       mastery, tierCount,
-      trend: exams.map((e) => ({ score: e.total_score, at: e.submitted_at })).reverse(),
+      trend: trendOf(exams),
+    });
+  }
+
+  // 预测分数只拿按真题结构考的那几次：那几张卷各部分一样、满分一样，按部分加权才有意义。
+  // 不够两次（主要是自己组卷、老师出的卷），就按最近几次的得分率给一个百分比。
+  const structured = recent.filter((e) => (e.paper_kind || 'TEMPLATE') === 'TEMPLATE');
+  const sameMode = structured.filter((e) => (e.score_mode || 'SCORE') === (structured[0].score_mode || 'SCORE')).slice(0, 5);
+  if (sameMode.length < 2) {
+    return c.json({
+      enoughData: true, examCount: exams.length, statistical: rateForecast(exams), mastery, tierCount, trend: trendOf(exams),
     });
   }
 
   // 统计层：按部分算近期得分率，时间衰减加权
   const bySection = new Map();
-  exams.forEach((e, i) => {
+  sameMode.forEach((e, i) => {
     const w = DECAY[i] ?? 0;
-    const secs = e.section_scores ? JSON.parse(e.section_scores) : [];
-    for (const s of secs) {
+    for (const s of e.sections) {
       if (!bySection.has(s.sectionOrd)) {
         bySection.set(s.sectionOrd, { sectionType: s.sectionType, maxScore: s.maxScore, num: 0, den: 0 });
       }
@@ -486,23 +563,24 @@ studyRouter.get('/assessment', async (c) => {
     sectionPrediction.reduce((n, s) => n + (s.predicted || 0), 0) * 10
   ) / 10;
 
-  const totals = exams.map((e) => e.total_score).filter((v) => typeof v === 'number');
-  const mean = totals.reduce((a, b) => a + b, 0) / (totals.length || 1);
-  const sd = Math.sqrt(totals.reduce((a, b) => a + (b - mean) ** 2, 0) / (totals.length || 1));
-  const band = Math.max(3, Math.round(sd * 10) / 10);
+  // 真题结构的模板也可以不设分值：那样"满分"是题数，折成百分比再给
+  if (sameMode[0].score_mode === 'PERCENT') {
+    const max = sectionPrediction.reduce((n, s) => n + s.maxScore, 0);
+    const point = max ? (predicted / max) * 100 : 0;
+    return c.json({
+      enoughData: true, examCount: sameMode.length, mastery, tierCount, trend: trendOf(exams),
+      statistical: { ...bandOf(point, sameMode.map((e) => (e.rate ?? 0) * 100)), unit: 'percent', sections: sectionPrediction },
+    });
+  }
+  const totals = sameMode.map((e) => e.total_score).filter((v) => typeof v === 'number');
 
   return c.json({
     enoughData: true,
-    examCount: exams.length,
-    statistical: {
-      predicted,
-      low: Math.max(0, Math.round((predicted - band) * 10) / 10),
-      high: Math.min(100, Math.round((predicted + band) * 10) / 10),
-      sections: sectionPrediction,
-    },
+    examCount: sameMode.length,
+    statistical: { ...bandOf(predicted, totals, sectionPrediction.reduce((n, s) => n + s.maxScore, 0)), unit: 'score', sections: sectionPrediction },
     mastery,
     tierCount,
-    trend: exams.map((e) => ({ score: e.total_score, at: e.submitted_at })).reverse(),
+    trend: trendOf(exams),
   });
 });
 
@@ -530,23 +608,27 @@ studyRouter.post('/ai/assessment', async (c) => {
   ).bind(me.id, courseCode).all();
 
   const { results: trend } = await c.env.DB.prepare(
-    `SELECT total_score FROM attempts
+    `SELECT ${examRateSql('attempts')} AS rate FROM attempts
       WHERE user_id = ? AND course_code = ? AND mode = 'EXAM' AND status = '已交卷'
-      ORDER BY submitted_at LIMIT 10`
+      ORDER BY submitted_at DESC, rowid DESC LIMIT 10`
   ).bind(me.id, courseCode).all();
 
   try {
     // 这里要自己读一次：assessPack / masteryCfg 是上面 /assessment 那个 handler 里的
     // 局部变量，跨 handler 用不到。node --check 查不出这种引用错误，只有真跑一次才会响。
     const aiPack = await loadPackByCourse(c.env.DB, courseCode);
+    const outOf = (rate) => Math.round(rate * Number(aiPack.rubric.fullScore) * 10) / 10;
     const out = await assessAbility(c.env, aiPack, {
       mastery: masteryRows.map((r) => ({
         name: r.name, correct: r.correct_count,
         total: r.correct_count + r.wrong_count, tier: masteryTier(r, aiPack.rubric.mastery),
       })),
       recentWrongTags: wrongTags.map((w) => w.name),
-      scoreTrend: trend.map((t) => t.total_score),
-      totalScore: body.statPredicted ?? null,
+      // 得分率折成满分制，由早到晚：提示词里写的是"总分"，而自己组的卷满分各不相同。
+      // 以前取的是最早的 10 次：考过十几次之后，AI 看到的一直是最开始那段
+      scoreTrend: trend.filter((t) => t.rate !== null).map((t) => outOf(t.rate)).reverse(),
+      totalScore: typeof body.statPredicted === 'number'
+        ? (body.statUnit === 'percent' ? outOf(body.statPredicted / 100) : body.statPredicted) : null,
     });
     await c.env.DB.prepare(
       `INSERT INTO assessments (user_id, course_code, stat_predicted_score, ai_predicted_low,

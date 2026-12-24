@@ -101,13 +101,12 @@ async function recentQuestionIds(db, userId, courseCode, recentN) {
 // 每篇覆盖的考点
 async function sectionTags(db, sectionIds) {
   if (!sectionIds.length) return new Map();
-  const holes = sectionIds.map(() => '?').join(',');
   const { results } = await db.prepare(
     `SELECT q.section_id, x.tag_id
        FROM questions q
        JOIN question_knowledge_points x ON x.question_id = q.question_id
-      WHERE q.section_id IN (${holes}) AND ${pickableSql('q')}`
-  ).bind(...sectionIds).all();
+      WHERE q.section_id IN (SELECT value FROM json_each(?)) AND ${pickableSql('q')}`
+  ).bind(JSON.stringify(sectionIds)).all();
   const map = new Map(sectionIds.map((id) => [id, new Set()]));
   for (const r of results) map.get(r.section_id)?.add(r.tag_id);
   return map;
@@ -128,7 +127,7 @@ async function questionTags(db, questionIds) {
 }
 
 // 用户在各考点上的正确率，用于难度倾向加权
-async function tagAccuracy(db, userId, courseCode) {
+export async function tagAccuracy(db, userId, courseCode) {
   const { results } = await db.prepare(
     `SELECT tag_id, correct_count, wrong_count
        FROM user_knowledge_mastery WHERE user_id = ? AND course_code = ?`
@@ -164,7 +163,7 @@ function pickWeighted(items, weightOf) {
 }
 
 // 与已用考点重叠最少的那些，并列时按难度权重随机挑一个
-function pickDiverse(pool, tagOf, usedTags, difficulty, accuracy) {
+export function pickDiverse(pool, tagOf, usedTags, difficulty, accuracy) {
   let best = Infinity;
   let tied = [];
   for (const cand of pool) {
@@ -300,7 +299,7 @@ export async function planPaper(db, { courseCode, userId, difficulty = '随机',
  */
 export async function examReadiness(db, { courseCode = null } = {}) {
   const { results: courses } = await db.prepare(
-    `SELECT co.course_code, co.course_name, co.total_score, s.code AS subject_code,
+    `SELECT co.course_code, co.course_name, co.total_score, co.exam_score_mode, s.code AS subject_code,
             (SELECT COUNT(*) FROM exams e WHERE e.course_code = co.course_code AND e.status = '已发布')
               AS published_exams
        FROM courses co LEFT JOIN subjects s ON s.subject_id = co.subject_id
@@ -318,6 +317,7 @@ export async function examReadiness(db, { courseCode = null } = {}) {
       publishedExams: co.published_exams, templateItems: rows.length, parts: [], ready: false, problem: null,
       // 改进阶段 2：模板各部分合计和课程满分，线上验证断两者相等（P1-A4 的"模板总分对不上就不组卷"要先看它绿）
       totalScore: co.total_score,
+      scoreMode: co.exam_score_mode === 'PERCENT' ? 'PERCENT' : 'SCORE',   // PERCENT：模板不设分值，合计不和满分比
       templateTotal: Math.round(rows.reduce((n, r) => n + Number(r.question_count) * Number(r.score_per_question), 0) * 100) / 100,
     };
     try {

@@ -32,7 +32,7 @@ export default function Students() {
           <table className="table responsive">
             <thead>
               <tr>
-                <th>账号</th><th>模考</th><th>客观题均分</th><th>最好成绩</th>
+                <th>账号</th><th>模考</th><th>平均得分率</th><th>最好一次</th>
                 <th>练习</th><th>作答题数</th><th>待订正</th><th>最近活动</th><th></th>
               </tr>
             </thead>
@@ -44,8 +44,8 @@ export default function Students() {
                     {s.disabled ? <span className="badge danger" style={{ marginLeft: 6 }}>已停用</span> : null}
                   </td>
                   <td data-label="模考">{s.exam_count}</td>
-                  <td data-label="客观题均分">{s.avg_objective ?? '—'}</td>
-                  <td data-label="最好成绩">{s.best_objective ?? '—'}</td>
+                  <td data-label="平均得分率">{s.avg_rate === null ? '—' : `${s.avg_rate}%`}</td>
+                  <td data-label="最好一次">{s.best_rate === null ? '—' : `${s.best_rate}%`}</td>
                   <td data-label="练习">{s.practice_count}</td>
                   <td data-label="作答题数">{s.answered}</td>
                   <td data-label="待订正">
@@ -91,16 +91,16 @@ export default function Students() {
           <div style={{ overflowX: 'auto' }}>
             <table className="table responsive">
               <thead>
-                <tr><th>类型</th><th>状态</th><th>客观题</th><th>开始时间</th><th>用时</th></tr>
+                <tr><th>类型</th><th>状态</th><th>得分率</th><th>开始时间</th><th>用时</th></tr>
               </thead>
               <tbody>
                 {detail.attempts.map((a) => (
                   <tr key={a.attempt_id}>
                     <td data-label="类型">
-                      {a.mode === 'EXAM' ? '模考' : `练习·${a.practice_stage || ''}`}
+                      {a.mode === 'EXAM' ? a.paper_title || '模考' : `练习·${a.practice_stage || ''}`}
                     </td>
                     <td data-label="状态">{a.status}</td>
-                    <td data-label="客观题">{a.objective_score ?? '—'}</td>
+                    <td data-label="得分率">{a.rate === null ? '—' : `${a.rate}%`}</td>
                     <td data-label="开始时间"><span className="small muted">{formatBeijing(a.started_at)}</span></td>
                     <td data-label="用时">
                       {a.duration_seconds ? `${Math.round(a.duration_seconds / 60)} 分钟` : '—'}

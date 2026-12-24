@@ -25,9 +25,12 @@ export function SectionBars({ sections }) {
               <span className="small">{s.sectionType}</span>
               <span className="small">
                 <strong>{pct}%</strong>
-                <span className="muted" style={{ marginLeft: 8 }}>
-                  预测 {s.predicted} / {s.maxScore}
-                </span>
+                {/* 自己组的卷每张构成不一样，没有"这一部分预测几分"这回事 */}
+                {s.predicted === null ? null : (
+                  <span className="muted" style={{ marginLeft: 8 }}>
+                    预测 {s.predicted} / {s.maxScore}
+                  </span>
+                )}
               </span>
             </div>
             <div className="bar" title={`${s.sectionType}：得分率 ${pct}%`}>
@@ -40,15 +43,15 @@ export function SectionBars({ sections }) {
   );
 }
 
-/** 历次模考总分。点少，所以每个点都画出来并标值。 */
+/** 历次模考得分率（百分比）：有按分值的卷、有按百分比的卷，满分也不一样，分数画不到一条线上。点少，每个点都画出来并标值。 */
 export function TrendLine({ trend }) {
-  const pts = trend.filter((t) => typeof t.score === 'number');
+  const pts = trend.filter((t) => typeof t.rate === 'number').map((t) => ({ score: Math.round(t.rate * 100) }));
   if (pts.length < 2) return <p className="small muted">至少两次模考才能看出趋势。</p>;
 
   // viewBox 收窄到 360：手机上几乎 1:1，字号不会被缩没
-  const W = 360, H = 170, padL = 32, padR = 14, padT = 24, padB = 26;
+  const W = 360, H = 170, padL = 40, padR = 14, padT = 24, padB = 26;
   const inset = 14;
-  const max = Math.max(100, ...pts.map((p) => p.score));
+  const max = 100;
   const x = (i) => padL + inset + (W - padL - padR - inset * 2) *
     (pts.length === 1 ? 0.5 : i / (pts.length - 1));
   const y = (v) => padT + (H - padT - padB) * (1 - v / max);
@@ -56,7 +59,7 @@ export function TrendLine({ trend }) {
 
   return (
     <div style={{ overflowX: 'auto' }}>
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="历次模考总分趋势"
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="历次模考得分率趋势"
         style={{ width: '100%', maxWidth: 520, display: 'block' }}>
         {[0, 0.5, 1].map((t) => (
           <g key={t}>
@@ -64,7 +67,7 @@ export function TrendLine({ trend }) {
             <line x1={padL} x2={W - padR} y1={y(max * t)} y2={y(max * t)}
               stroke="var(--line)" strokeWidth="1" />
             <text x={padL - 6} y={y(max * t) + 4} textAnchor="end" fontSize="11" fill="var(--muted)">
-              {Math.round(max * t)}
+              {Math.round(max * t)}%
             </text>
           </g>
         ))}
@@ -78,11 +81,11 @@ export function TrendLine({ trend }) {
               {/* 白描边把点从折线上托出来 */}
               <circle cx={x(i)} cy={y(p.score)} r="4.5" fill="var(--primary)"
                 stroke="#fff" strokeWidth="2">
-                <title>{`第 ${i + 1} 次：${p.score} 分`}</title>
+                <title>{`第 ${i + 1} 次：得分率 ${p.score}%`}</title>
               </circle>
               <text x={x(i)} y={y(p.score) + (near ? 17 : -10)} textAnchor="middle"
                 fontSize="12" fill="var(--ink)">
-                {p.score}
+                {p.score}%
               </text>
               <text x={x(i)} y={H - 8} textAnchor="middle" fontSize="11" fill="var(--muted)">
                 第 {i + 1} 次

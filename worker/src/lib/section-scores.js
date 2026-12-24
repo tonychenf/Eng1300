@@ -20,6 +20,20 @@ export function sectionMetaMap(json) {
   }
 }
 
+/**
+ * 一次模考的得分率（0–1）的 SQL：各部分得分里已经批完的那几部分，得分之和 ÷ 满分之和。a 是 attempts 的别名。
+ * 不用 total_score ÷ 满分：主观题还没批的时候那几道按 0 分算，得分率会凭空低一截。全都没批完的是 NULL，AVG 会跳过它。
+ */
+export const examRateSql = (a) => `(SELECT SUM(json_extract(j.value, '$.score')) * 1.0 / NULLIF(SUM(json_extract(j.value, '$.maxScore')), 0)
+  FROM json_each(COALESCE(${a}.section_scores, '[]')) j WHERE COALESCE(json_extract(j.value, '$.pendingAi'), 0) = 0)`;
+
+/** 同一个口径，给已经读出来的 section_scores 用。 */
+export function rateOfSections(sections) {
+  const done = (sections || []).filter((s) => !s.pendingAi);
+  const max = done.reduce((n, s) => n + Number(s.maxScore || 0), 0);
+  return max > 0 ? done.reduce((n, s) => n + Number(s.score || 0), 0) / max : null;
+}
+
 export async function sectionScoresFromDb(db, attemptId, pack) {
   const att = await db.prepare('SELECT section_meta FROM attempts WHERE attempt_id = ?').bind(attemptId).first();
   const meta = sectionMetaMap(att?.section_meta);

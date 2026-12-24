@@ -45,16 +45,16 @@ export async function wrongbookWrites(db, userId, courseCode, entries, { attempt
     );
   }
 
-  // 答对只影响已经在错题本里的题：连对够次数就标记订正
-  for (const questionId of right) {
+  // 答对只影响已经在错题本里的题：连对够次数就标记订正。答对的合成一句：一张卷可以有 150 题
+  if (right.length) {
     writes.push(
       db.prepare(
         `UPDATE wrong_items
             SET streak_correct = streak_correct + 1,
                 corrected = CASE WHEN streak_correct + 1 >= ? THEN 1 ELSE corrected END,
                 updated_at = datetime('now')
-          WHERE user_id = ? AND question_id = ? AND ${guard.sql}`
-      ).bind(CORRECT_STREAK_TO_CLEAR, userId, questionId, ...guard.binds)
+          WHERE user_id = ? AND question_id IN (SELECT value FROM json_each(?)) AND ${guard.sql}`
+      ).bind(CORRECT_STREAK_TO_CLEAR, userId, JSON.stringify(right), ...guard.binds)
     );
   }
 

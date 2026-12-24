@@ -393,8 +393,9 @@ try {
       // 老格式 .doc：当场说清要另存为 .docx，不加进来
       await page.setInputFiles('[data-testid="import-files"]', { name: '老格式.doc', mimeType: 'application/msword',
         buffer: Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(504)]) });
+      // 认那条报错，不认页面上一直有的那句"请先另存为 .docx"的说明
       check('PC｜老版本 .doc：说清另存为 .docx、没加进来',
-        `${await shows(page.locator('text=/另存为.*\\.docx/'))}/${await page.locator('[data-testid="import-doc"]').count()}`, 'true/0');
+        `${await shows(page.locator('.alert', { hasText: /「老格式\.doc」.*另存为.*\.docx/ }))}/${await page.locator('[data-testid="import-doc"]').count()}`, 'true/0');
       // 页面读完就清空选择框（好再选同一个文件），所以在 change 那一刻记下进来的文件名
       await page.locator('[data-testid="import-files"]').evaluate((el) => {
         window.__picked = [];

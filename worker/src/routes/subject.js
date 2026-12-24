@@ -55,7 +55,7 @@ subjectRouter.get('/s/:subjectCode', async (c) => {
 subjectRouter.get('/s/:subjectCode/courses', async (c) => {
   const s = c.get('subject');
   const { results } = await c.env.DB.prepare(
-    `SELECT co.course_code, co.course_name, co.time_limit_minutes, co.total_score,
+    `SELECT co.course_code, co.course_name, co.time_limit_minutes, co.total_score, co.exam_score_mode,
             (SELECT COUNT(*) FROM exams e
               WHERE e.course_code = co.course_code AND e.status = '已发布') AS published_exams,
             (SELECT COUNT(*) FROM questions q

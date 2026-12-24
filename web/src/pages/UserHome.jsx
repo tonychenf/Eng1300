@@ -5,6 +5,7 @@ import { useAuth } from '../auth.jsx';
 import { Icon } from '../components/icons.jsx';
 import { useSubject } from '../subject.jsx';
 import { formatBeijing } from '../lib/time.js';
+import { attemptResult, pct } from '../lib/score.js';
 import { greeting, lastSevenDays, streakDays } from '../lib/activity.js';
 
 // 学科首页（2026-11-16 改版，用户：「首页做的酷炫一点」）：
@@ -99,11 +100,12 @@ function Donut({ segments, size = 128, stroke = 16, children }) {
   );
 }
 
-function scoreOf(a) {
-  if (a.status === '进行中' || a.objective_score === null) return null;
-  if (a.pending_ai > 0) return { value: Number(a.objective_score), text: `${a.objective_score}+`, max: Number(a.max_score), note: '主观题待批改' };
-  const v = Number(a.total_score ?? a.objective_score);
-  return { value: v, text: `${v}`, max: Number(a.max_score), note: `满分 ${a.max_score}` };
+// 成绩环中间那个数：设了分值的卷是分数，不设分值的卷是答对的百分比
+function ringOf(a) {
+  const r = attemptResult(a);
+  if (!r || r.rate === null) return null;
+  if (a.score_mode === 'PERCENT') return { pct: r.rate, value: Number(pct(r.rate).slice(0, -1)), unit: '%', sub: '最近模考答对' };
+  return { pct: r.rate, value: Number(a.pending_ai > 0 ? a.objective_score : a.total_score ?? a.objective_score), unit: '', sub: `最近模考 / ${a.max_score}` };
 }
 
 export default function UserHome() {
@@ -133,8 +135,7 @@ export default function UserHome() {
   const exams = rows.filter((a) => a.mode === 'EXAM');
   const doneExams = exams.filter((a) => a.status !== '进行中');
   const practices = rows.filter((a) => a.mode === 'PRACTICE');
-  const last = doneExams.length ? scoreOf(doneExams[0]) : null;
-  const lastPct = last && last.max > 0 ? last.value / last.max : 0;
+  const last = doneExams.length ? ringOf(doneExams[0]) : null;
   const times = rows.map((a) => a.started_at);
   const streak = history ? streakDays(times, now) : 0;
   const week = lastSevenDays(times, now);
@@ -187,9 +188,9 @@ export default function UserHome() {
           </div>
           <div className="hero2-ring">
             {last ? (
-              <Ring pct={lastPct}>
-                <span className="ring-num"><CountUp value={last.value} decimals={Number.isInteger(last.value) ? 0 : 1} /></span>
-                <span className="ring-sub">最近模考 / {last.max}</span>
+              <Ring pct={last.pct}>
+                <span className="ring-num"><CountUp value={last.value} decimals={Number.isInteger(last.value) ? 0 : 1} />{last.unit}</span>
+                <span className="ring-sub">{last.sub}</span>
               </Ring>
             ) : (
               <div className="ring-empty"><Icon name="trophy" size={28} /><span>考完一次模考<br />这里显示成绩环</span></div>
@@ -274,19 +275,19 @@ export default function UserHome() {
           </div>
           <div className="card list-card">
             {rows.slice(0, 4).map((a) => {
-              const sc = scoreOf(a);
+              const sc = a.mode === 'EXAM' ? attemptResult(a) : null;
               return (
                 <Link key={a.attempt_id} className="list-row" to={linkOf(a)}>
                   <span className={`tile-icon sm tone-${a.mode === 'EXAM' ? 'violet' : 'indigo'}`}>
                     <Icon name={a.mode === 'EXAM' ? 'exam' : 'target'} size={18} />
                   </span>
                   <span className="list-main">
-                    <strong>{a.mode === 'EXAM' ? '模拟考试' : '专项练习'}</strong>
+                    <strong>{a.mode === 'EXAM' ? a.paper_title || '模拟考试' : '专项练习'}</strong>
                     <span className="tiny muted">{formatBeijing(a.started_at)}</span>
                   </span>
                   {a.status === '进行中'
                     ? <span className="badge warn">进行中</span>
-                    : sc ? <span className="list-score">{sc.text}</span> : <span className="badge ok">已完成</span>}
+                    : sc ? <span className="list-score">{sc.big}</span> : <span className="badge ok">已完成</span>}
                 </Link>
               );
             })}
@@ -299,11 +300,8 @@ export default function UserHome() {
         {courses.map((c) => (
           <div className="card card-pad course-card" key={c.course_code}>
             <h3 style={{ fontSize: 16 }}>{c.course_name}</h3>
-            <p className="small muted" style={{ margin: '6px 0 0' }}>
-              考试时长 {c.time_limit_minutes} 分钟 · 满分 {c.total_score} 分
-            </p>
-            <p className="small" style={{ margin: '4px 0 0' }}>
-              可用真题 <strong>{c.published_exams}</strong> 套 · 题目 <strong>{c.published_questions}</strong> 道
+            <p className="small" style={{ margin: '6px 0 0' }}>
+              卷子和资料 <strong>{c.published_exams}</strong> 份 · 题目 <strong>{c.published_questions}</strong> 道
             </p>
           </div>
         ))}
