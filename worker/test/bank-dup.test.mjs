@@ -121,12 +121,31 @@ for (const code of ['english', 'biochem', 'pubeng']) {
   const squash = (x) => JSON.stringify([x.stem, x.options, x.answer, (x.items || []).map((i) => i.answer), x.prompt]).replace(/\\n|\s/g, '');
   const by = new Map();
   for (const q of all) by.set(squash(q), (by.get(squash(q)) || 0) + 1);
-  const wrong = r.duplicates.flatMap((d) => d.ids).filter((id) => by.get(squash(all.find((q) => q.id === id))) < 2);
-  check(`${code}：认成重复的 ${r.excluded.size} 道，都真的一字不差`, wrong, []);
-  const bank = { questions: secs.filter((s) => !s.passage).flatMap((s) => s.questions), passages: secs.filter((s) => s.passage) };
+  // 单词不按题面逐字比（同一个词，教材里写「n. 结论」、样卷里写「结论」）：这里核拼写一样、而且题面里有同一个中文词
+  const zh = (x) => new Set(String(x.stem).replace(/[(（][^)）]*[)）]/g, '').match(/[\u4e00-\u9fff]+/g) || []);
+  const sameWord = (a, b) => a.id !== b.id && b.type === 'spell_word' && a.answer.toLowerCase() === b.answer.toLowerCase() && [...zh(a)].some((w) => zh(b).has(w));
+  const wrong = r.duplicates.flatMap((d) => d.ids).map((id) => all.find((q) => q.id === id))
+    .filter((q) => (q.type === 'spell_word' ? !all.some((o) => sameWord(q, o)) : by.get(squash(q)) < 2)).map((q) => `${q.answer} ${q.stem}`);
+  check(`${code}：认成重复的 ${r.excluded.size} 道，都真的是同一道（单词看拼写和意思，别的一字不差）`, wrong, []);
+  const bank = { words: all.filter((q) => q.type === 'spell_word'), questions: secs.filter((s) => !s.passage).flatMap((s) => s.questions), passages: secs.filter((s) => s.passage) };
   const again = matchDuplicates(secs, bank);
   check(`${code}：${all.length} 道原样再传一次，全部排除、没有要看的`, [again.excluded.size, again.flags.length], [all.length, 0]);
 }
+
+console.log('== 单词：看拼写和意思，不看题面写法 ==');
+const w = (id, word, stem) => nq(id, stem, null, word, { type: 'spell_word' });
+const words = (news, olds) => matchDuplicates([{ title: 'Unit 1', passage: '', questions: news }], { questions: [], passages: [], words: olds.map((o) => ({ ...o, examId: 'e1', label: '旧卷' })) });
+check('词性写法、多写一个意思：还是同一个词', kinds(words([w('q1', 'Conclusion', 'n. 结论；结尾')], [w('b1', 'conclusion', '结论')])), { out: ['q1'], flags: [] });
+check('拼写一样、意思不沾边：两个词都要', kinds(words([w('q1', 'content', 'n. 内容')], [w('b1', 'content', 'a. 满足的')])), { out: [], flags: [] });
+check('题面一样、词不一样（都是「使沮丧」）：两个词都要，也不用人看', kinds(words([w('q1', 'depress', 'v. 使沮丧')], [w('b1', 'frustrate', 'v. 使沮丧')])), { out: [], flags: [] });
+check('同一份里抄了两遍：留前面那个', kinds(words([w('q1', 'tide', 'n. 潮汐'), w('q2', 'tide', '潮汐')], [])), { out: ['q2'], flags: [] });
+const unit6 = ['candle 蜡烛', 'bridge 桥', 'whistle 口哨', 'ladder 梯子'].map((x, i) => w(`q${i + 1}`, ...x.split(' ')));
+const old = (n) => unit6.slice(0, n).map((q, i) => ({ ...q, id: `b${i + 1}` }));
+const partial = (n, opt) => { const r = matchDuplicates([{ title: 'Unit 6', passage: '', questions: unit6 }], { questions: [], passages: [], words: old(n).map((o) => ({ ...o, examId: 'e1', label: '样卷' })) }, opt); return [[...r.excluded], r.wordsElsewhere]; };
+check('一组里只有少数几个别处考过：整组照加，数出来几个', partial(1), [[], 1]);
+check('一半以上都有了：有的不加，只加新的', [partial(2), partial(3)], [[['q1', 'q2'], 0], [['q1', 'q2', 'q3'], 0]]);
+check('整组都有了：一个不加', partial(4), [['q1', 'q2', 'q3', 'q4'], 0]);
+check('名单里写着是哪个词', words([w('q1', 'tide', 'n. 潮汐')], [w('b1', 'tide', '潮汐')]).duplicates[0].stem, 'tide n. 潮汐');
 
 console.log('== 去库里找候选（真的 SQLite） ==');
 const sql = new DatabaseSync(':memory:');
@@ -167,6 +186,12 @@ check('很短的题也找得到，采分点从得分单元里读', await names(a
 check('开头认错一个字：靠结尾找到', await names(ask([nq('q1', LONG.replace('下列', '丅列'), O, 'B')])), ['near:o1']);
 check('结尾的选项认错一个字：靠开头找到', await names(ask([nq('q1', LONG, [...O.slice(0, 3), 'D. 寸'], 'B')])), ['near:o1']);
 check('停用了的不算、别的学科的不算', await names(ask([nq('q1', '停用了的那道题，题面有这么长，粗筛也找得到', O, 'A'), nq('q2', '别的学科里的一道题，题面有这么长，粗筛也找得到', O, 'A')])), []);
+addQ('w1', 'old-s1', 90, nq('w1', '结论', null, null, { type: 'spell_word' }));
+ins('question_items', { question_id: 'w1', item_ord: 1, subject_id: sid, item_kind: 'BLANK', answer: 'Conclusion', weight: 1 });
+addQ('w2', 'old-s1', 91, nq('w2', '潮汐', null, 'tide', { type: 'spell_word' }), { retired_at: '2026-12-01 00:00:00' });
+addQ('w3', 'pe-s1', 92, nq('w3', '旗帜', null, 'banner', { type: 'spell_word' }));
+check('单词按拼写去找：答案写在得分单元里、大小写不同也找得到；停用的、别的学科的不算',
+  [await names(ask([w('q1', 'conclusion', 'n. 结论')])), await names(ask([w('q2', 'tide', 'n. 潮汐')])), await names(ask([w('q3', 'banner', 'n. 旗帜')]))], [['q1=w1@旧卷'], [], []]);
 check('整篇原文：找得到', await names(ask(five(nq), PASSAGE)), ['q1+q2+q3+q4+q5=p1@旧卷']);
 check('有原文的题不会混进没有原文的里比', await names(ask([nq('q1', '', po(0), 'A')])), []);
 queries = 0;

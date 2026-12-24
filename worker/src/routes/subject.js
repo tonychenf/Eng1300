@@ -7,6 +7,7 @@ import { Hono } from 'hono';
 import { pickableSql } from '../lib/pickable.js';
 import { requireAuth } from '../lib/auth.js';
 import { resolveSubject } from '../lib/subject.js';
+import { wordCountSql } from '../lib/words.js';
 
 export const subjectRouter = new Hono();
 
@@ -58,7 +59,8 @@ subjectRouter.get('/s/:subjectCode/courses', async (c) => {
             (SELECT COUNT(*) FROM exams e
               WHERE e.course_code = co.course_code AND e.status = '已发布') AS published_exams,
             (SELECT COUNT(*) FROM questions q
-              WHERE q.course_code = co.course_code AND ${pickableSql('q')}) AS published_questions
+              WHERE q.course_code = co.course_code AND ${pickableSql('q')}) AS published_questions,
+            ${wordCountSql('co')} AS word_count
        FROM courses co
       WHERE co.subject_id = ?
       ORDER BY co.course_code`

@@ -556,7 +556,7 @@ importRouter.post('/exams/:examId/ai-answers', async (c) => {
 // ① 后台上传的（origin='UPLOAD'）。种子导入的归仓库管：删了之后要等种子文件变了才会重导，
 //    这期间库和仓库对不上，而且没有任何地方提示。
 // ② 没有发布。已发布的学员正在用，先「撤回发布」——删除不顺手替人撤回。
-// ③ 没有学员数据引用它的题（作答、答题记录、错题本）。这三张表的外键指着题目，
+// ③ 没有学员数据引用它的题（作答、答题记录、错题本、背单词的进度）。这几张表的外键指着题目，
 //    要删题就得连它们一起删，学员的成绩报告和错题本会少一块，
 //    这不是"删一章内容"该有的后果。只想让学员看不到，撤回发布就够了。
 //
@@ -584,13 +584,14 @@ importRouter.delete('/exams/:examId', async (c) => {
                SELECT attempt_id FROM attempt_questions WHERE question_id IN (${ofGroup})
                UNION
                SELECT attempt_id FROM answer_records WHERE question_id IN (${ofGroup}))) AS attempts,
-            (SELECT COUNT(*) FROM wrong_items WHERE question_id IN (${ofGroup})) AS wrong`
-  ).bind(examId, examId, examId).first();
-  if (used.attempts > 0 || used.wrong > 0) {
+            (SELECT COUNT(*) FROM wrong_items WHERE question_id IN (${ofGroup})) AS wrong,
+            (SELECT COUNT(*) FROM word_progress WHERE question_id IN (${ofGroup})) AS words`
+  ).bind(examId, examId, examId, examId).first();
+  if (used.attempts > 0 || used.wrong > 0 || used.words > 0) {
     return bad(c, 409, 'in_use',
-      `${name}已经有学员做过：${used.attempts} 次作答、${used.wrong} 条错题记录用到了它的题。` +
-      '删了会让他们的成绩报告和错题本缺一块，所以不能删；只想让学员看不到的话，用「撤回发布」。',
-      { attempts: used.attempts, wrongItems: used.wrong });
+      `${name}已经有学员做过：${used.attempts} 次作答、${used.wrong} 条错题记录${used.words ? `、${used.words} 条背单词的进度` : ''}用到了它的题。` +
+      '删了会让他们的成绩报告、错题本和背单词的进度缺一块，所以不能删；只想让学员看不到的话，用「撤回发布」。',
+      { attempts: used.attempts, wrongItems: used.wrong, wordProgress: used.words });
   }
 
   const res = await db.batch([

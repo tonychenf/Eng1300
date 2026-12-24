@@ -16,6 +16,8 @@ import PracticeNew from './pages/PracticeNew.jsx';
 import PracticeRun from './pages/PracticeRun.jsx';
 import PracticeSummary from './pages/PracticeSummary.jsx';
 import WrongBook from './pages/WrongBook.jsx';
+import WordsNew from './pages/WordsNew.jsx';
+import WordsRun from './pages/WordsRun.jsx';
 import Assessment from './pages/Assessment.jsx';
 // 后台页面按需加载（CR L1，2026-10-07）：学员从来用不到它们，以前却每次打开登录页都要一并下载。
 // 管理员进到 /admin 时才去取，每页一小块。
@@ -56,7 +58,7 @@ const ADMIN_NAV = [
 
 // 学员导航按学科生成：不同学科的功能顺序不一样（生化的主路径是章节练习，
 // 排在模考之前），所以这里接收学科而不是用一个写死的数组。
-function userNav(subject) {
+function userNav(subject, courses) {
   const p = (rest) => `/app/${subject.code}${rest}`;
   const practiceFirst = subject.contentGroupKind === 'TEXTBOOK_CHAPTER';
   // tab：手机底部标签栏里放的（短名字 tabLabel），其余收进「更多」
@@ -65,6 +67,8 @@ function userNav(subject) {
   return [
     { to: p(''), label: '学科首页', end: true, icon: 'home', tab: true, tabLabel: '首页' },
     ...(practiceFirst ? [practice, exam] : [exam, practice]),
+    // 有单词的课才有：生化这类没有单词表的学科点进去是空的
+    ...((courses || []).some((c) => c.word_count > 0) ? [{ to: p('/words'), label: '背单词', icon: 'letters' }] : []),
     { to: p('/wrongbook'), label: '错题本', icon: 'book', tab: true, tabLabel: '错题本' },
     { to: p('/assessment'), label: '能力评估', icon: 'chart' },
     { to: p('/history'), label: '历史记录', icon: 'clock' },
@@ -99,9 +103,9 @@ function SubjectError({ error }) {
 
 // 学科外壳：等 SubjectProvider 把学科取回来，再用它生成导航
 function SubjectShell({ children }) {
-  const { loading, subject } = useSubject();
+  const { loading, subject, courses } = useSubject();
   if (loading || !subject) return <div className="empty"><Loading /></div>;
-  return <Shell nav={userNav(subject)} title={subject.name} subject={subject}>{children}</Shell>;
+  return <Shell nav={userNav(subject, courses)} title={subject.name} subject={subject}>{children}</Shell>;
 }
 
 export default function App() {
@@ -128,6 +132,9 @@ export default function App() {
       <Route path="/app/:subjectCode/practice/:attemptId/run" element={
         <Guard><PracticeRun /></Guard>
       } />
+      <Route path="/app/:subjectCode/words/run" element={
+        <Guard><WordsRun /></Guard>
+      } />
 
       <Route path="/app/:subjectCode/*" element={
         <Guard>
@@ -139,6 +146,7 @@ export default function App() {
                 <Route path="exam/:attemptId/report" element={<ExamReport />} />
                 <Route path="practice/new" element={<PracticeNew />} />
                 <Route path="practice/:attemptId/summary" element={<PracticeSummary />} />
+                <Route path="words" element={<WordsNew />} />
                 <Route path="wrongbook" element={<WrongBook />} />
                 <Route path="assessment" element={<Assessment />} />
                 <Route path="history" element={<History />} />

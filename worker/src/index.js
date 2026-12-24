@@ -7,6 +7,7 @@ import { aiRouter } from './routes/admin-ai.js';
 import { examRouter } from './routes/exam.js';
 import { practiceRouter } from './routes/practice.js';
 import { studyRouter } from './routes/study.js';
+import { wordsRouter } from './routes/words.js';
 import { adminStatsRouter } from './routes/admin-stats.js';
 import { adminSubjectsRouter } from './routes/admin-subjects.js';
 import { adminSetupRouter } from './routes/admin-setup.js';
@@ -258,6 +259,7 @@ app.route('/api', subjectRouter);
 app.route('/api', examRouter);
 app.route('/api', practiceRouter);
 app.route('/api', studyRouter);
+app.route('/api', wordsRouter);
 
 // ---- 后台 ----
 const admin = new Hono();

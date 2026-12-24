@@ -13,6 +13,9 @@ import { chat, costOf, mapLimit, resolveSettings } from './ai.js';
 import { pageQuickIssues, altDiffs } from './import-checks.js';
 import { assignIds, chunkPages, piecePages, textBefore, halvePiece, splitPiece, splitFailure, assembleSplit,
   SPLIT_MAX_ATTEMPTS, SPLIT_MAX_BUSY, busyBackoffSec } from './import-split.js';
+import { dropLines, extractWordLists, hasMoreThanHeadings, wordSections } from './import-words.js';
+import { ensureSpellType } from './words.js';
+import { SPELL_TYPE } from './word-sense.js';
 
 export const IMPORT_LIMITS = {
   maxPages: 50,          // 一次导入最多 50 页（用户 2026-11-10 定）
@@ -153,19 +156,45 @@ async function sectionTypesOf(db, subjectId) {
   return results.map((r) => r.type).filter(Boolean);
 }
 
-/** 这一轮要拆的页（重拍的只拆重拍那几页），按页序。 */
-async function splitPagesOf(db, job) {
-  const { results: pageRows } = await db.prepare(
-    `SELECT p.page_no, p.printed_page, p.text, p.status, ps.kind, ps.filename, ps.part, ps.parts
-       FROM import_pages p LEFT JOIN import_page_sources ps ON ps.job_id = p.job_id AND ps.page_no = p.page_no
-      WHERE p.job_id = ? ORDER BY p.page_no`
-  ).bind(job.job_id).all();
+/**
+ * 这一轮要拆的页（重拍的只拆重拍那几页），按页序。
+ * 要认单词表的任务（import_job_words）：先按规则把单词行取出来（lists），剩下的文字才交给 AI（toSplit）。
+ * 认的时候看全部页——一个 unit 的单词表会跨页，标题在前一页——再挑出这一轮那几页的。
+ * 只在分批时认一次（plan）存下来，后面每次醒来照用：两千来行认一遍要几毫秒，免费档一次总共 10 毫秒。
+ */
+async function splitPagesOf(db, job, { plan = false } = {}) {
+  const [pageRes, modeRes] = await db.batch([
+    db.prepare(
+      `SELECT p.page_no, p.printed_page, p.text, p.status, ps.kind, ps.filename, ps.part, ps.parts
+         FROM import_pages p LEFT JOIN import_page_sources ps ON ps.job_id = p.job_id AND ps.page_no = p.page_no
+        WHERE p.job_id = ? ORDER BY p.page_no`
+    ).bind(job.job_id),
+    db.prepare('SELECT mode, found_json FROM import_job_words WHERE job_id = ?').bind(job.job_id),
+  ]);
+  const wordsRow = modeRes.results[0];
+  const mode = wordsRow?.mode || 'off';
   const draft = job.draft_json ? JSON.parse(job.draft_json) : null;
   const only = draft?.resplitPages?.length ? new Set(draft.resplitPages.map(Number)) : null;
-  const pages = pageRows.filter((p) => p.status === '已识别' && (!only || only.has(p.page_no)))
+  let all = pageRes.results.filter((p) => p.status === '已识别')
     .map((p) => ({ pageNo: p.page_no, printedPage: p.printed_page, text: p.text,
       source: p.kind ? { kind: p.kind, filename: p.filename, part: p.part, parts: p.parts } : null }));
-  return { draft, only, pages, pageMap: new Map(pages.map((p) => [p.pageNo, p])), order: pages.map((p) => p.pageNo) };
+  let words = { lists: [], repeated: 0 };
+  const before = new Map(all.map((p) => [p.pageNo, p.text]));
+  if (mode !== 'off') {
+    let x = !plan && wordsRow.found_json ? JSON.parse(wordsRow.found_json) : null;
+    if (!x) {
+      const { lists, repeated, gone } = extractWordLists(all);
+      x = { lists, repeated, gone };
+      await db.prepare('UPDATE import_job_words SET found_json = ? WHERE job_id = ?').bind(JSON.stringify(x), job.job_id).run();
+    }
+    all = dropLines(all, x.gone);
+    words = { repeated: x.repeated,
+      lists: x.lists.map((l) => ({ ...l, words: l.words.filter((w) => !only || only.has(w.pageNo)) })).filter((l) => l.words.length) };
+  }
+  const pages = all.filter((p) => !only || only.has(p.pageNo));
+  // 取走单词之后只剩标题的页不用再交给 AI；本来就没有单词的页照旧
+  const toSplit = mode === 'only' ? [] : pages.filter((p) => p.text === before.get(p.pageNo) || hasMoreThanHeadings(p.text));
+  return { draft, only, mode, words, pages, toSplit, pageMap: new Map(pages.map((p) => [p.pageNo, p])), order: pages.map((p) => p.pageNo) };
 }
 
 const failJob = (db, jobId, message) => db.prepare(
@@ -175,17 +204,36 @@ const failJob = (db, jobId, message) => db.prepare(
 /** 分批：这一轮的页按 chunkPages 分好，一批一行（上一轮的批先清掉）。没有页可拆的直接收尾或记失败。 */
 async function planSplit(env, job) {
   const db = env.DB;
-  const ctx = await splitPagesOf(db, job);
+  const ctx = await splitPagesOf(db, job, { plan: true });
   if (!ctx.pages.length && !ctx.only) return failJob(db, job.job_id, '一页都没有识别出来，拆不了题。请检查「图片解析 AI」的配置，或重拍后重试');
   const stmts = [db.prepare('DELETE FROM import_split_chunks WHERE job_id = ?').bind(job.job_id)];
-  for (const chunk of chunkPages(ctx.pages)) {
+  if (ctx.mode === 'only' && !ctx.words.lists.length && !ctx.only) {
+    return failJob(db, job.job_id, '没有认出单词表（要一行一个：英文单词、词性、中文意思，连着 3 行以上）。资料里要是有题，请重新导入、选「单词和题目都要」');
+  }
+  const chunks = chunkPages(ctx.toSplit);
+  for (const chunk of chunks) {
     stmts.push(db.prepare(
       `INSERT INTO import_split_chunks (job_id, page_from, off_from, off_to, pages_json, status) VALUES (?, ?, 0, NULL, ?, '待拆')`
     ).bind(job.job_id, chunk[0].pageNo, JSON.stringify(chunk.map((p) => p.pageNo))));
   }
   await db.batch(stmts);
-  // 重拍的页一页都没识别出来：没东西可拆，直接收尾（去掉这几页原来的题）
-  if (!ctx.pages.length) await finishSplit(env, job.job_id, new Map());
+  // 没东西要 AI 拆，直接收尾：重拍的页一页都没识别出来（去掉这几页原来的题）；只要单词的；整份就是单词表的
+  if (!chunks.length) await finishSplit(env, job.job_id, new Map());
+}
+
+/** 页都有结果的任务：认领（同时到的只有一个改得成）、分批。 */
+async function claimAndPlan(env, job) {
+  const r = await env.DB.prepare(
+    `UPDATE import_jobs SET status = '拆题中', updated_at = datetime('now') WHERE job_id = ? AND status = '识别中'`
+  ).bind(job.job_id).run();
+  if (r.meta.changes) await planSplit(env, job);
+}
+
+/** 只要单词、又没有照片的任务：不用 AI，点了开始当场做完，不等下一分钟的 cron。回最后的状态。 */
+export async function planNow(env, jobId) {
+  const load = () => env.DB.prepare('SELECT * FROM import_jobs WHERE job_id = ?').bind(jobId).first();
+  await claimAndPlan(env, await load());
+  return (await load()).status;
 }
 
 /** 一批的标签（页面、失败原因里用）：第 3 页 / 第 3–4 段 / 第 5 页的一部分 */
@@ -328,13 +376,17 @@ async function finishSplit(env, jobId, cache) {
       + `点「重新拆题」只重拆没拆成的${failed.length > 1 ? '这几' : '这一'}批`);
     return true;
   }
-  const { sections, answerKeyUnmatched } = assembleSplit(rows.map((r) => JSON.parse(r.result_json)), ctx.pages, ctx.types);
+  const split = assembleSplit(rows.map((r) => JSON.parse(r.result_json)), ctx.pages, ctx.types);
+  const { answerKeyUnmatched } = split;
+  // 单词表排在最前面：夹在 AI 拆的大题中间，跨大题连着编的题号会被它打断
+  const sections = [...wordSections(ctx.words.lists), ...split.sections];
+  if (ctx.words.lists.length && !ctx.types.some((t) => t.code === SPELL_TYPE)) await ensureSpellType(db, ctx.job);
   const { draft, only } = ctx;
   let next;
   if (!only) {
     assignIds(sections);
     next = { sections, resolved: [], edited: {}, nextId: sections.reduce((n, s) => n + s.questions.length, 0) + 1,
-      answerKeyUnmatched: answerKeyUnmatched || [] };
+      answerKeyUnmatched: answerKeyUnmatched || [], ...(ctx.words.repeated ? { wordsRepeated: ctx.words.repeated } : {}) };
   } else {
     // 重拍：去掉这几页原来的题，新拆出来的题按大题类别 + 标题放回原来那一部分（没有就加在最后）
     next = { ...draft, resplitPages: [] };
@@ -347,6 +399,7 @@ async function finishSplit(env, jobId, cache) {
         hit.questions.push(...ns.questions);
         hit.questions.sort((a, b) => a.pageNo - b.pageNo || (a.no ?? 0) - (b.no ?? 0));
         if (ns.passage && !hit.passage) hit.passage = ns.passage;
+        if (hit.words) hit.questions.forEach((q, i) => { q.no = i + 1; });   // 单词的题号是我们编的，重新数一遍
       } else next.sections.push(ns);
     }
     next.sections = next.sections.filter((s) => s.questions.length);
@@ -380,12 +433,7 @@ async function splitTick(env, done) {
     `SELECT j.* FROM import_jobs j WHERE j.status = '拆题中' AND j.updated_at < datetime('now', ?)
         AND NOT EXISTS (SELECT 1 FROM import_split_chunks c WHERE c.job_id = j.job_id)`
   ).bind(`-${SPLIT_LIMITS.staleMinutes} minutes`).all();
-  for (const job of ready) {
-    const r = await db.prepare(
-      `UPDATE import_jobs SET status = '拆题中', updated_at = datetime('now') WHERE job_id = ? AND status = '识别中'`
-    ).bind(job.job_id).run();
-    if (r.meta.changes) await planSplit(env, job);
-  }
+  for (const job of ready) await claimAndPlan(env, job);
   for (const job of orphans) await planSplit(env, job);
 
   const pending = await db.prepare(

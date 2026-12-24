@@ -17,6 +17,7 @@ import { ANSWER_CONFIRMED } from '../lib/pickable.js';
 import { JUDGE_KINDS } from '../lib/question-items.js';
 import { answerLetters, choiceTypes, isManyShape, severalLetters } from '../lib/choice.js';
 import { pointsNotIn } from '../lib/answer-points.js';
+import { SPELL_TYPE } from '../lib/word-sense.js';
 
 export const answersRouter = new Hono();
 const bad = (c, status, error, message, extra = {}) => c.json({ error, message, ...extra }, status);
@@ -200,6 +201,8 @@ answersRouter.get('/exams/:examId/answer-queue', async (c) => {
     types: data.types,   // 单选 / 多选当场换题型要用
     held: data.qs.filter((q) => q.status === '存疑').length,
     // 答案确认了、还没发布的：先跳过几道就发布了这一章，后来核完的那几道要再发布一次（2026-12-22）
+    // 背单词的题有几道：发布完告诉人去哪儿背（2026-12-24）
+    words: data.qs.filter((q) => q.question_type === SPELL_TYPE).length,
     unpublished: data.qs.filter((q) => q.answer_state === ANSWER_CONFIRMED && q.status === '草稿').length,
     nextExam: shapeNextPending(next.results[0]),
     bookCompare: book.length ? { compared: book.length, same: bookSame, rate: bookSame / book.length } : null,

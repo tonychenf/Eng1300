@@ -114,7 +114,8 @@ export function checkDraft(draft, pages = [], types = {}) {
     let prevNo = null;
     let seen = false;
     let unnumbered = 0;
-    for (let k = 0; k < qs.length; k++) {
+    // 单词表的题号是我们自己编的（lib/import-words.js），去掉几个就会跳号，不查；也不当成"上一部分编到几"
+    for (let k = 0; k < qs.length && !s.words; k++) {
       const q = qs[k];
       const doc = docOf(q);
       if (prevDoc !== null && doc !== null && doc !== prevDoc) { prevNo = null; seen = false; unnumbered = 0; prevLast = null; }
@@ -141,7 +142,7 @@ export function checkDraft(draft, pages = [], types = {}) {
       unnumbered = 0;
     }
     const lastKnown = [...qs].reverse().find((q) => Number.isInteger(q.no));
-    if (lastKnown) prevLast = lastKnown.no;
+    if (lastKnown && !s.words) prevLast = lastKnown.no;
     if (Number.isInteger(s.printedCount) && s.printedCount > 0 && s.printedCount !== qs.length) {
       add(`count:${si}`, 'count', 'section', `${where}书上写 ${s.printedCount} 题，认出了 ${qs.length} 题`, { sectionIdx: si, pageNo: qs[0]?.pageNo });
     }
