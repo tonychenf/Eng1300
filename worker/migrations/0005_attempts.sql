@@ -24,7 +24,13 @@ CREATE TABLE IF NOT EXISTS attempts (
   pending_manual INTEGER NOT NULL DEFAULT 0,
   -- 改进阶段 2：组卷时存下每个部分的名称和提示 [{ord,label,note}]。报告读它，不现读模板——
   -- 模板改名、调顺序之后现读会把旧报告的部分名改错。空 = 旧卷
-  section_meta TEXT
+  section_meta TEXT,
+  -- 组卷改版（2026-12-24）。这张卷是怎么来的：TEMPLATE 按真题结构、FREE 自己组卷、PAPER 老师出的卷子；空 = 改版之前的卷，都是按真题结构
+  paper_kind TEXT,
+  -- PERCENT = 不设分值、按答对的百分比算（每题记 1，attempt_questions.score_per_question = 1）；空或 SCORE = 按分值
+  score_mode TEXT,
+  paper_id TEXT,                 -- 老师出的卷子的编号（papers）；卷子删了这里照旧留着，不加外键
+  paper_title TEXT               -- 那时候的卷名：报告、历史记录读它，不现读 papers
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id, course_code, started_at DESC);
 

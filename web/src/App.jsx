@@ -38,6 +38,8 @@ const Export = lazy(() => import('./pages/admin/Export.jsx'));
 const SubjectNew = lazy(() => import('./pages/admin/SubjectSetup.jsx').then((m) => ({ default: m.SubjectNew })));
 const SubjectSetup = lazy(() => import('./pages/admin/SubjectSetup.jsx').then((m) => ({ default: m.SubjectSetup })));
 const TemplateEdit = lazy(() => import('./pages/admin/TemplateEdit.jsx'));
+const Papers = lazy(() => import('./pages/admin/Papers.jsx').then((m) => ({ default: m.Papers })));   // 老师出卷子
+const PaperEdit = lazy(() => import('./pages/admin/Papers.jsx').then((m) => ({ default: m.PaperEdit })));
 const OcrBench = lazy(() => import('./pages/admin/OcrBench.jsx'));   // 第二期：识别实测
 const ImportNew = lazy(() => import('./pages/admin/ImportPages.jsx').then((m) => ({ default: m.ImportNew })));   // 第三期：AI 拆题导入
 const ImportJob = lazy(() => import('./pages/admin/ImportPages.jsx').then((m) => ({ default: m.ImportJob })));
@@ -48,6 +50,7 @@ const ADMIN_NAV = [
   { to: '/admin', label: '题库总览', end: true, icon: 'grid' },
   { to: '/admin/subjects', label: '学科管理', icon: 'layers' },
   { to: '/admin/bank', label: '试卷与校对', icon: 'file' },
+  { to: '/admin/papers', label: '组卷', icon: 'exam' },
   { to: '/admin/students', label: '学员学情', icon: 'chart' },
   { to: '/admin/users', label: '账号管理', icon: 'users' },
   { to: '/admin/export', label: '数据导出', icon: 'download' },
@@ -181,6 +184,9 @@ export default function App() {
               <Route path="import/:jobId/review" element={<ImportJob />} />
               <Route path="bank/:examId/answers" element={<AnswerReview />} />
               <Route path="bank/:examId" element={<BankReview />} />
+              <Route path="papers" element={<Papers />} />
+              <Route path="papers/new" element={<PaperEdit />} />
+              <Route path="papers/:paperId" element={<PaperEdit />} />
               <Route path="students" element={<Students />} />
               <Route path="export" element={<Export />} />
               <Route path="users" element={<Users />} />

@@ -5,6 +5,7 @@ import { Alert, Loading, PageHead } from '../components/ui.jsx';
 import { Question, OptionBank, sharedOptionsOf } from '../components/questions.jsx';
 import { RichText } from '../components/rich-text.jsx';
 import { useSubject } from '../subject.jsx';
+import { attemptName, pct as pctText } from '../lib/score.js';
 
 // 不足一分钟就显示秒，免得刚交卷的报告写着"用时 0 分钟"
 function formatDuration(seconds) {
@@ -27,26 +28,45 @@ export default function ExamReport() {
     get(`/attempts/${attemptId}/report`).then(setRep).catch((e) => setError(e.message));
   }, [attemptId]);
 
+  // 一次调用最多批 12 道主观题、分析 20 道错题（免费档一次调用的子请求有上限），剩下的服务端说在 remaining 里，
+  // 这里接着调到做完；某一轮一道都没做成就停，不然一直失败的题会让页面一直调下去。
   async function runAi() {
     setAiBusy(true); setAiMsg(null);
+    const percent = rep.attempt.scoreMode === 'PERCENT';
+    const sum = { graded: 0, blank: 0, failed: 0, score: 0, wrongDone: 0, wrongFailed: 0 };
+    let essay = null, paused = '';
     try {
-      const r = await post(`/ai/attempts/${attemptId}/run`);
+      for (let round = 0; round < 12; round++) {
+        const r = await post(`/ai/attempts/${attemptId}/run`);
+        const sub = r.subjective || {};
+        if (r.essay && r.essay.status !== 'already') essay = r.essay;
+        sum.graded += sub.graded || 0; sum.blank += sub.blank || 0; sum.score += sub.score || 0;
+        // 没批成的下一轮会再试，所以"失败几道"只算最后一轮的
+        sum.failed = sub.failed || 0;
+        sum.wrongDone += r.wrongItems?.done || 0; sum.wrongFailed = r.wrongItems?.failed || 0;
+        paused = r.wrongItems?.paused ? r.wrongItems.message : '';
+        const left = (r.remaining?.subjective || 0) + (r.remaining?.wrongItems || 0);
+        const did = (sub.graded || 0) + (sub.blank || 0) + (r.wrongItems?.done || 0) + (['graded', 'blank'].includes(r.essay?.status) ? 1 : 0);
+        if (!left || !did || paused) break;
+        setAiMsg({ kind: 'info', text: r.remaining.subjective ? `已批 ${sum.graded + sum.blank} 道，还有 ${r.remaining.subjective} 道，正在接着批` : '主观题批完了，正在分析错题' });
+      }
       const parts = [];
-      if (r.essay?.status === 'graded') parts.push(`作文 ${r.essay.total} 分`);
-      else if (r.essay?.status === 'blank') parts.push('作文未作答，记 0 分');
-      else if (r.essay?.status === 'failed') parts.push('作文批改失败，可稍后重试');
+      if (essay?.status === 'graded') parts.push(percent ? '作文批改好了' : `作文 ${essay.total} 分`);
+      else if (essay?.status === 'blank') parts.push('作文未作答，记 0 分');
+      else if (essay?.status === 'failed') parts.push('作文批改失败，可稍后重试');
       // 采分点式主观题（生化名词解释、问答……）一题一个结果，汇总着说
-      const sub = r.subjective;
-      if (sub?.graded) parts.push(`主观题批改了 ${sub.graded} 道，共得 ${sub.score} 分`);
-      if (sub?.blank) parts.push(`${sub.blank} 道主观题没作答，记 0 分`);
-      if (sub?.failed) parts.push(`${sub.failed} 道主观题批改失败，可稍后再点一次重试`);
-      if (r.wrongItems?.done) parts.push(`${r.wrongItems.done} 道错题已生成解析`);
-      if (r.wrongItems?.failed) parts.push(`${r.wrongItems.failed} 道错题解析失败`);
-      const ok = r.essay?.status !== 'failed' && !sub?.failed && !r.wrongItems?.failed;
+      if (sum.graded) parts.push(`主观题批改了 ${sum.graded} 道${percent ? '' : `，共得 ${Math.round(sum.score * 100) / 100} 分`}`);
+      if (sum.blank) parts.push(`${sum.blank} 道主观题没作答，记 0 分`);
+      if (sum.failed) parts.push(`${sum.failed} 道主观题批改失败，可稍后再点一次重试`);
+      if (sum.wrongDone) parts.push(`${sum.wrongDone} 道错题已生成解析`);
+      if (sum.wrongFailed) parts.push(`${sum.wrongFailed} 道错题解析失败`);
+      if (paused) parts.push(paused);
+      const ok = essay?.status !== 'failed' && !sum.failed && !sum.wrongFailed;
       setAiMsg({ kind: ok ? 'success' : 'error', text: parts.join('，') || '没有需要处理的内容' });
       setRep(await get(`/attempts/${attemptId}/report`));
     } catch (e) {
       setAiMsg({ kind: 'error', text: `AI 暂时不可用：${e.message}。客观题成绩不受影响。` });
+      get(`/attempts/${attemptId}/report`).then(setRep).catch(() => {});   // 前几轮批好的照样显示出来
     } finally { setAiBusy(false); }
   }
 
@@ -67,13 +87,17 @@ export default function ExamReport() {
   const essayOnly = pendingQs.length > 0 && pendingQs.every((q) => q.questionType === 'essay');
   const pending = attempt.pendingAi > 0;
   const pct = objectiveMax ? Math.round((attempt.objectiveScore / objectiveMax) * 100) : 0;
+  // 不设分值的卷：每题一样重，写"答对 34 / 40 题"；主观题按得分率折算（采分点答到一半算半道）
+  const percent = attempt.scoreMode === 'PERCENT';
+  const judged = all.filter((q) => !q.needsAi || q.aiJudged);
+  const got = Math.round(judged.reduce((n, q) => n + (Number(q.score) || 0), 0) * 100) / 100;
   const weak = knowledgePoints.filter((k) => k.correct / k.total < 0.6);
 
   return (
     <>
       <PageHead
-        title="成绩报告"
-        desc={`${attempt.difficulty} · 用时 ${formatDuration(attempt.durationSeconds)}`}
+        title={attempt.paperTitle || '成绩报告'}
+        desc={`${attempt.paperKind === 'PAPER' ? '' : `${attemptName({ paper_kind: attempt.paperKind })} · `}用时 ${formatDuration(attempt.durationSeconds)}`}
         actions={<Link className="btn ghost sm" to={path('/history')}>历史记录</Link>}
       />
 
@@ -83,7 +107,16 @@ export default function ExamReport() {
 
       <div className="card card-pad" style={{ marginBottom: 16 }}>
         <div className="spread">
-          {pending || !aiQs.length ? (
+          {percent ? (
+            <div>
+              <div className="small muted">{pending ? '已批的部分答对' : '答对'}</div>
+              <div className="score-big" data-testid="total-score">{judged.length ? pctText(got / judged.length) : '—'}</div>
+              <div className="tiny muted">
+                {judged.length ? `答对 ${got} / ${judged.length} 题` : '都是主观题，批改完才有成绩'}
+                {aiQs.length && !pending ? '（主观题按答到几成算）' : ''}
+              </div>
+            </div>
+          ) : pending || !aiQs.length ? (
             <div>
               <div className="small muted">{aiQs.length ? '客观题得分' : '得分'}</div>
               <div className="score-big">
@@ -108,7 +141,8 @@ export default function ExamReport() {
           )}
           {pending ? (
             <span className="badge gray" data-testid="pending-badge">
-              {essayOnly ? `作文 ${pendingPts} 分待 AI 批改` : `主观题 ${pendingQs.length} 道（${pendingPts} 分）待 AI 批改`}
+              {essayOnly ? `作文${percent ? '' : ` ${pendingPts} 分`}待 AI 批改`
+                : `主观题 ${pendingQs.length} 道${percent ? '' : `（${pendingPts} 分）`}待 AI 批改`}
             </span>
           ) : null}
         </div>
@@ -126,13 +160,13 @@ export default function ExamReport() {
         ) : null}
         {history.attempts > 1 ? (
           <p className="small muted" style={{ marginBottom: 0, marginTop: 12 }}>
-            你已完成 {history.attempts} 次模考，客观题平均 {history.avgObjective?.toFixed(1)} 分。
+            你已完成 {history.attempts} 次模考{history.avgRate === null ? '' : `，平均得分率 ${pctText(history.avgRate)}`}。
           </p>
         ) : null}
       </div>
 
       <div className="card card-pad" style={{ marginBottom: 16 }}>
-        <h2 style={{ fontSize: 16, marginBottom: 12 }}>各部分得分</h2>
+        <h2 style={{ fontSize: 16, marginBottom: 12 }}>{percent ? '各部分' : '各部分得分'}</h2>
         <div className="stack">
           {sectionScores.map((s) => (
             <div key={s.sectionOrd}>
@@ -140,7 +174,7 @@ export default function ExamReport() {
                 <span className="small">第 {s.sectionOrd} 部分 · {s.sectionType}</span>
                 <span className="small">
                   {s.pendingAi ? <span className="muted">待批改</span>
-                    : <><strong>{s.score}</strong> <span className="muted">/ {s.maxScore}</span></>}
+                    : <><strong>{s.score}</strong> <span className="muted">/ {s.maxScore}{percent ? ' 题' : ''}</span></>}
                 </span>
               </div>
               <div className={`bar${s.pendingAi ? '' : s.score / s.maxScore >= 0.6 ? ' ok' : ' warn'}`}>

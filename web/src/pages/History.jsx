@@ -4,14 +4,8 @@ import { get } from '../api.js';
 import { Alert, Empty, Loading, PageHead } from '../components/ui.jsx';
 import { useSubject } from '../subject.jsx';
 import { formatBeijing } from '../lib/time.js';
+import { attemptName, attemptResult } from '../lib/score.js';
 
-// 成绩一栏：主观题没批完时只说客观题；批完了是总分。分母是这张卷的满分（服务端按上卷的题现加），
-// 以前写死"/ 70"——那是英语的客观题满分，生化的卷子照它显示全错。
-function scoreText(a) {
-  if (a.status === '进行中' || a.objective_score === null) return '—';
-  if (a.pending_ai > 0) return `客观题 ${a.objective_score} 分，主观题待批改`;
-  return `${a.total_score ?? a.objective_score} / ${a.max_score}`;
-}
 
 export default function History() {
   const { path, courses } = useSubject();
@@ -39,19 +33,19 @@ export default function History() {
         <div className="card" style={{ overflowX: 'auto' }}>
           <table className="table responsive">
             <thead>
-              <tr><th>时间</th><th>难度</th><th>状态</th><th>成绩</th><th>用时</th><th></th></tr>
+              <tr><th>时间</th><th>卷子</th><th>状态</th><th>成绩</th><th>用时</th><th></th></tr>
             </thead>
             <tbody>
               {exams.map((a) => (
                 <tr key={a.attempt_id}>
                   <td data-label="时间">{formatBeijing(a.started_at)}</td>
-                  <td data-label="难度">{a.difficulty}</td>
+                  <td data-label="卷子">{attemptName(a)}</td>
                   <td data-label="状态">
                     {a.status === '进行中'
                       ? <span className="badge warn">进行中</span>
                       : <span className="badge ok">已交卷</span>}
                   </td>
-                  <td data-label="成绩">{scoreText(a)}</td>
+                  <td data-label="成绩">{attemptResult(a)?.text ?? '—'}</td>
                   <td data-label="用时">
                     {a.duration_seconds ? `${Math.round(a.duration_seconds / 60)} 分钟` : '—'}
                   </td>

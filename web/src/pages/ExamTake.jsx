@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { get, post, put } from '../api.js';
 import { Alert, Loading } from '../components/ui.jsx';
 import { Question, OptionBank, sharedOptionsOf, hasAnswer } from '../components/questions.jsx';
@@ -24,6 +24,8 @@ function passageNeeded(section) {
 export default function ExamTake() {
   const { subjectCode, attemptId } = useParams();
   const navigate = useNavigate();
+  // 组卷时的提醒（有几道最近考过、老师的卷子里有几道现在用不了）：组卷页一点就进来了，提醒带到这里说
+  const notes = useLocation().state?.warnings || [];
 
   const [data, setData] = useState(null);
   const [answers, setAnswers] = useState({});
@@ -188,12 +190,13 @@ export default function ExamTake() {
           {/* 题库还不够、每张卷这一部分都一样时如实说（P1-G2，拍板 10） */}
           {section.sectionNote ? <div className="exam-sub section-note">{section.sectionNote}</div> : null}
           <div className="exam-sub">
-            已答 {answeredCount}/{all.length}
+            {data.attempt.paperTitle ? `${data.attempt.paperTitle} · ` : ''}已答 {answeredCount}/{all.length}
             {saving ? ' · 保存中…' : ''}
           </div>
         </div>
-        <div className={`timer${remaining !== null && remaining <= WARN_AT ? ' warn' : ''}`}>
-          {remaining === null ? '--:--' : mmss(remaining)}
+        {/* 不限时的卷不放倒计时；服务端给的剩余时间是 null */}
+        <div className={remaining === null ? 'timer none' : `timer${remaining <= WARN_AT ? ' warn' : ''}`}>
+          {remaining === null ? '不限时' : mmss(remaining)}
         </div>
         <button className="btn sm" onClick={confirmSubmit} disabled={submitting}>
           {submitting ? '交卷中…' : '交卷'}
@@ -207,6 +210,9 @@ export default function ExamTake() {
           </div>
         ) : null}
         {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
+        {notes.length && !answeredCount ? (
+          <div style={{ marginBottom: 12 }}><Alert kind="info">{notes.map((n) => <div key={n}>{n}</div>)}</Alert></div>
+        ) : null}
 
         <nav className="sec-nav">
           {sections.map((s, i) => {

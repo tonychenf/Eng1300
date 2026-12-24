@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { get, post, put } from '../../api.js';
 import { Alert, Loading, PageHead } from '../../components/ui.jsx';
+import { ScoreMode } from '../../components/paper.jsx';
 
 // 组卷模板（改进阶段 2 P1-B1～B4）。每行一个部分：名称、从哪类题里抽、怎么抽、抽几题、每题几分。
-// 手机上每行是一张卡；没有模板时可以"按一份样卷生成草稿"，只填分值。
-// 保存时服务端校验合计 = 满分（拍板 3），两人同时改时后到的 409。
+// 手机上每行是一张卡；没有模板时可以"按一份样卷生成草稿"。
+// 分值选填（2026-12-24）：不填就按答对的百分比算；填的话保存时服务端校验合计 = 满分（拍板 3）。两人同时改时后到的 409。
 
 const toKey = (f) => (f?.questionTypes ? `t:${f.questionTypes[0]}` : f?.sectionTypes ? `s:${f.sectionTypes[0]}` : '');
 const fromKey = (k) => (k.startsWith('t:') ? { questionTypes: [k.slice(2)] } : k.startsWith('s:') ? { sectionTypes: [k.slice(2)] } : {});
@@ -16,6 +17,7 @@ export default function TemplateEdit() {
   const [view, setView] = useState(null);
   const [rows, setRows] = useState([]);
   const [exams, setExams] = useState([]);
+  const [byScore, setByScore] = useState(true);
   const [draftFrom, setDraftFrom] = useState('');
   const [error, setError] = useState('');
   const [problems, setProblems] = useState([]);
@@ -24,6 +26,8 @@ export default function TemplateEdit() {
 
   const apply = (v) => {
     setView(v);
+    // 还没有模板的默认不填分值；已经配过的照它原来的
+    setByScore(v.items.length > 0 && v.scoreMode !== 'PERCENT');
     setRows(v.items.map((r) => ({ ...r, filterKey: toKey(r.filter) })));
   };
   useEffect(() => {
@@ -47,7 +51,7 @@ export default function TemplateEdit() {
     try {
       const r = await post(`/admin/subjects/${id}/template/draft`, { examId: draftFrom });
       setRows(r.items.map((it) => ({ ...it, scorePerQuestion: '', filterKey: toKey(it.filter) })));
-      setMsg(`按「${r.from.label}」生成了 ${r.items.length} 个部分，照试卷说明填上每题几分再保存。`);
+      setMsg(`按「${r.from.label}」生成了 ${r.items.length} 个部分，看看对不对，没问题就保存。`);
     } catch (e) { setError(e.message); }
   }
 
@@ -56,9 +60,10 @@ export default function TemplateEdit() {
     try {
       const v = await put(`/admin/subjects/${id}/template`, {
         version: view.version,
+        scoreMode: byScore ? 'SCORE' : 'PERCENT',
         items: rows.map((r) => ({
           label: String(r.label || '').trim(), filter: fromKey(r.filterKey || ''), pickUnit: r.pickUnit,
-          questionCount: Number(r.questionCount), scorePerQuestion: Number(r.scorePerQuestion),
+          questionCount: Number(r.questionCount), ...(byScore ? { scorePerQuestion: Number(r.scorePerQuestion) } : {}),
         })),
       });
       apply(v);
@@ -77,7 +82,7 @@ export default function TemplateEdit() {
 
   return (
     <>
-      <PageHead title={`组卷模板：${view.subject.name}`} desc={`满分 ${expected} 分 · ${view.course.timeLimitMinutes} 分钟。只影响以后组的卷。`} />
+      <PageHead title={`组卷模板：${view.subject.name}`} desc={`${byScore ? `满分 ${expected} 分 · ` : ''}${view.course.timeLimitMinutes} 分钟。只影响以后组的卷。`} />
       <p className="small"><Link to={`/admin/subjects/${id}/setup`}>← 返回开新课引导</Link></p>
       {error ? <div style={{ marginBottom: 12 }}><Alert>{error}</Alert></div> : null}
       {problems.length > 1 ? (
@@ -88,7 +93,7 @@ export default function TemplateEdit() {
       {!rows.length ? (
         <div className="card card-pad" style={{ marginBottom: 12 }} data-testid="draft-card">
           <strong className="small">按一份样卷生成草稿</strong>
-          <p className="tiny muted">选一份整套的样卷，按它的结构生成几个部分、每部分抽什么、抽几题。你只要填每题几分。</p>
+          <p className="tiny muted">选一份整套的样卷，按它的结构生成几个部分、每部分抽什么、抽几题。</p>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <select className="input" style={{ flex: '1 1 200px' }} value={draftFrom} onChange={(e) => setDraftFrom(e.target.value)} data-testid="draft-from">
               <option value="">选一份样卷</option>
@@ -99,11 +104,12 @@ export default function TemplateEdit() {
         </div>
       ) : null}
 
-      <div className={`card card-pad template-total${cents(total) === cents(expected) ? '' : ' bad'}`} style={{ marginBottom: 12 }} data-testid="template-total">
+      <div className="card card-pad" style={{ marginBottom: 12 }}><ScoreMode byScore={byScore} onChange={setByScore} /></div>
+      {byScore ? <div className={`card card-pad template-total${cents(total) === cents(expected) ? '' : ' bad'}`} style={{ marginBottom: 12 }} data-testid="template-total">
         合计 <strong>{total}</strong> 分 / 满分 {expected} 分
         {diff < 0 ? <span className="badge danger" style={{ marginLeft: 8 }}>还差 {-diff} 分</span> : null}
         {diff > 0 ? <span className="badge danger" style={{ marginLeft: 8 }}>多了 {diff} 分</span> : null}
-      </div>
+      </div> : null}
 
       <div className="stack template-rows">
         {rows.map((r, i) => {
@@ -151,16 +157,16 @@ export default function TemplateEdit() {
                   <span className="tiny muted">{r.pickUnit === 'SECTION' ? '每篇几题（只抽一篇）' : '抽几题'}</span>
                   <input className="input" inputMode="numeric" value={r.questionCount ?? ''} onChange={(e) => set(i, 'questionCount', e.target.value)} />
                 </label>
-                <label className="field">
+                {byScore ? <label className="field">
                   <span className="tiny muted">每题几分</span>
                   <input className={`input${r.scorePerQuestion === '' || r.scorePerQuestion == null ? ' need' : ''}`} inputMode="decimal"
                     value={r.scorePerQuestion ?? ''} onChange={(e) => set(i, 'scorePerQuestion', e.target.value)} data-testid="score-input" />
-                </label>
+                </label> : null}
               </div>
               <div className="tiny" style={{ marginTop: 6 }}>
-                小计 {Math.round((Number(r.questionCount) || 0) * (Number(r.scorePerQuestion) || 0) * 100) / 100} 分
+                {byScore ? <span style={{ marginRight: 12 }}>小计 {Math.round((Number(r.questionCount) || 0) * (Number(r.scorePerQuestion) || 0) * 100) / 100} 分</span> : null}
                 {rd ? (
-                  <span className={rd.ok ? 'muted' : 'danger-text'} style={{ marginLeft: 12 }}>
+                  <span className={rd.ok ? 'muted' : 'danger-text'}>
                     {rd.pickUnit === 'SECTION' ? `可选 ${rd.available} 篇` : `可选 ${rd.available} 题 / 需要 ${rd.required}`}
                     {rd.ok ? ' ✓' : (rd.pickUnit === 'SECTION' ? '，凑不够' : `，差 ${rd.required - rd.available} 题`)}
                   </span>

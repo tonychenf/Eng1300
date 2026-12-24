@@ -95,12 +95,13 @@ const STEPS = [
   { key: 'create', title: '建课', done: () => true },
   { key: 'upload', title: '传资料', done: (c) => c.items.groups > 0 },
   { key: 'answers', title: '核答案', done: (c) => c.items.groups > 0 && c.items.pendingAnswers === 0 },
-  { key: 'template', title: '配组卷', done: (c) => c.items.templateOk },
   { key: 'publish', title: '发布', done: (c) => c.items.publishedQuestions > 0 && c.items.unpublishedGroups === 0 },
   { key: 'grant', title: '开通学员', done: (c) => c.items.students > 0 },
+  // 不配模板也能模考（2026-12-24）：学员自己组卷，或者老师在「组卷」里出卷子。所以排到最后、不催
+  { key: 'template', title: '按真题结构考', optional: true, done: (c) => c.items.templateOk },
 ];
 
-const STATE_TEXT = { not_usable: '还不能用', practice_only: '能练习、还不能模考', ready: '已就绪' };
+const STATE_TEXT = { not_usable: '还不能用', template_issue: '能用，组卷模板要改', ready: '已就绪' };
 
 export function SubjectSetup() {
   const { id } = useParams();
@@ -145,7 +146,7 @@ export function SubjectSetup() {
   if (error && !cl) return <Alert>{error}</Alert>;
   if (!cl) return <Loading />;
   const s = cl.subject;
-  const firstUndone = STEPS.findIndex((st) => !st.done(cl));
+  const firstUndone = STEPS.findIndex((st) => !st.optional && !st.done(cl));
 
   const action = (key) => {
     switch (key) {
@@ -175,7 +176,7 @@ export function SubjectSetup() {
       case 'template': return it.templateItems
         ? (it.templateOk ? (it.examReady ? '模板配好了，能组出卷' : `模板配好了，题还不够：${it.examShortages.join('、')}`)
           : `模板加起来 ${it.templateTotal} 分，和满分 ${cl.course?.totalScore} 对不上`)
-        : '还没配';
+        : '想让学员按真卷的部分和题量考，才需要配。不配的话，学员自己组卷，或者你在「组卷」里出卷子';
       case 'publish': return it.unpublishedGroups ? `${it.unpublishedGroups} 组有已确认的题还没发布` : `已发布 ${it.publishedQuestions} 道`;
       case 'grant': return `${it.students} 名学员已开通${s.autoGrantNewUsers ? '；以后新建的学员也自动开通' : ''}`;
       default: return '';
@@ -198,7 +199,7 @@ export function SubjectSetup() {
       {msg ? <div style={{ marginBottom: 12 }}><Alert kind="success">{msg}</Alert></div> : null}
 
       <div className="card card-pad" style={{ marginBottom: 12 }}>
-        <span className={`badge ${cl.state === 'ready' ? 'ok' : cl.state === 'practice_only' ? 'warn' : 'gray'}`} data-testid="setup-state">
+        <span className={`badge ${cl.state === 'ready' ? 'ok' : cl.state === 'template_issue' ? 'warn' : 'gray'}`} data-testid="setup-state">
           {STATE_TEXT[cl.state]}
         </span>
       </div>
@@ -213,6 +214,7 @@ export function SubjectSetup() {
                 <div>
                   <span className="step-num">{done ? '✓' : i + 1}</span>
                   <strong>{st.title}</strong>
+                  {st.optional ? <span className="badge gray" style={{ marginLeft: 8 }}>可选</span> : null}
                   <div className="tiny muted" style={{ marginTop: 4 }}>{detail(st.key)}</div>
                 </div>
                 {action(st.key)}

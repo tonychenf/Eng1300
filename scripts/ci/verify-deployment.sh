@@ -204,25 +204,27 @@ if [ -n "${ADMIN_TOKEN:-}" ]; then
     check "已发布的章节没有未处理的解析存疑" \
       "$(jq -r '[.exams[].open_notes] | add // 0' "$T/published.json" 2>/dev/null)" "0"
 
-    # 组卷模板（2026-10-04）：生化的模板写在仓库文件里、从没进过库，学员点「生成试卷」才知道，
-    # 这里一直是绿的。不变量是"有已发布章节的课程都配了组卷模板"；按现在已发布的题凑不凑得够
-    # 只打信息不判红——停用、撤回是管理员的正常操作，新章节发布前凑不够也正常。
+    # 组卷模板：以前断"有已发布章节的课程都配了模板"——那时没有模板就考不了。2026-12-24 起学员能自己组卷、
+    # 老师能出卷子，不配模板是正常选择，所以改成断仓库里给了模板的课程（英语在迁移里，生化、公共英语在模板文件里）模板都在库里：
+    # 生化的模板就漏过一次，写在仓库文件里、从没进过库。按现在已发布的题凑不凑得够只打信息不判红。
     curl -sS -m 30 -o "$T/readiness.json" "$WORKER_URL/api/admin/bank/exam-readiness" \
       -H "Authorization: Bearer $TOKEN" || true
     if ! jq -e '.courses | type == "array"' "$T/readiness.json" >/dev/null 2>&1; then
       echo "  FAIL 读不到组卷体检（收到的前 200 字：$(head -c 200 "$T/readiness.json" 2>/dev/null)）"; FAIL=1
     else
-      NO_TPL=$(jq -r '[.courses[] | select(.publishedExams > 0 and .templateItems == 0) | .courseCode] | join("、")' "$T/readiness.json")
+      # 英语 13000 的模板写在迁移 0002 里，没有模板文件，单列
+      WANT_TPL=$({ echo 13000; cat "$SUBJ_ROOT"/*/exam-template.json 2>/dev/null | jq -r '.courseCode'; } | jq -R . | jq -s -c .)
+      NO_TPL=$(jq -r --argjson want "$WANT_TPL" '[.courses[] | select((.courseCode | IN($want[])) and .publishedExams > 0 and .templateItems == 0) | .courseCode] | join("、")' "$T/readiness.json")
       if [ -z "$NO_TPL" ]; then
-        echo "  OK   有已发布章节的课程都配了组卷模板"
+        echo "  OK   仓库里带组卷模板的课程（$(jq -r 'join("、")' <<<"$WANT_TPL")），有已发布章节的模板都在库里"
       else
-        echo "  FAIL 有已发布章节的课程都配了组卷模板（没有模板：$NO_TPL）"; FAIL=1
+        echo "  FAIL 仓库里带组卷模板的课程，有已发布章节的模板都在库里（没有模板：$NO_TPL）"; FAIL=1
       fi
       # 改进阶段 2（2026-11-08）：模板各部分合计等于课程满分。后台能改模板、改满分了，两边对不上时
       # 学员拿到的是一张总分不对的卷。先在这里断它，线上绿了再打开组卷时的 422 拦截（PRD P1-A4）
-      BAD_TOTAL=$(jq -r '[.courses[] | select(.templateItems > 0 and ((.templateTotal * 100 | round) != (.totalScore * 100 | round)))
+      BAD_TOTAL=$(jq -r '[.courses[] | select(.templateItems > 0 and .scoreMode != "PERCENT" and ((.templateTotal * 100 | round) != (.totalScore * 100 | round)))
                           | "\(.courseCode)：模板 \(.templateTotal) / 满分 \(.totalScore)"] | join("、")' "$T/readiness.json")
-      check "配了组卷模板的课程，模板合计等于满分" "${BAD_TOTAL:-全部相等}" "全部相等"
+      check "组卷模板按分值算的课程，合计等于满分" "${BAD_TOTAL:-全部相等}" "全部相等"
       jq -r '.courses[] | select(.publishedExams > 0) | "     （" + .courseCode + " 组卷："
         + (if .problem then "模板有问题：" + .problem elif .ready then "凑得够" else "凑不够" end)
         + (if (.parts | length) > 0 then "，" + ([.parts[] | .label + " " + (.available | tostring)

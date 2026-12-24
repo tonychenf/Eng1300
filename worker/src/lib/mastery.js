@@ -62,11 +62,11 @@ export async function masteryWrites(db, userId, courseCode, entries, guard) {
   const tagIds = [...new Set(entries.flatMap((e) => e.tagIds))];
   if (!tagIds.length) return [];
 
-  const holes = tagIds.map(() => '?').join(',');
+  // 考点整个当一个参数传：D1 一句最多 100 个参数，一张卷可以有 150 题
   const { results } = await db.prepare(
     `SELECT * FROM user_knowledge_mastery
-      WHERE user_id = ? AND course_code = ? AND tag_id IN (${holes})`
-  ).bind(userId, courseCode, ...tagIds).all();
+      WHERE user_id = ? AND course_code = ? AND tag_id IN (SELECT value FROM json_each(?))`
+  ).bind(userId, courseCode, JSON.stringify(tagIds)).all();
 
   const state = new Map();
   for (const r of results) state.set(r.tag_id, { ...r });

@@ -293,11 +293,11 @@ check "发布了的题数 = 已确认的题数（待核的扣下）" \
 check "一键发布写了审计" "$(one "SELECT COUNT(*) FROM admin_audit WHERE action = 'subject.publish_all' AND subject_id = $CP_ID;")" "1"
 A "$BASE/admin/subjects/$CP_ID/checklist" > "$WORK/cl2.json"
 check "发布后不再有待发布的组" "$(jq -r '.items.unpublishedGroups' "$WORK/cl2.json")" "0"
-# 待核的翻译题没发布：句子翻译凑不够就组不出卷 → 能练习、还不能模考
+# 待核的翻译题没发布：句子翻译凑不够，按真题结构组不出卷（学员照样能自己组卷）→ 模板要改
 SENT_OK=$(one "SELECT COUNT(*) FROM questions WHERE course_code = 'pecopy-main' AND question_type = 'sentence_translate' AND status = '已发布';")
 WANT_SENT=$(jq -r '[.items[] | select(.filter.questionTypes // [] | index("sentence_translate")) | .questionCount] | add' "$TPL_JSON")
 check "（前提）已发布的句子翻译 $SENT_OK 道 < 模板要的 $WANT_SENT 道" "$([ "$SENT_OK" -lt "$WANT_SENT" ] && echo 是 || echo 否)" "是"
-check "所以状态是能练习、还不能模考" "$(jq -r '.state' "$WORK/cl2.json")" "practice_only"
+check "所以状态是：能用，组卷模板要改" "$(jq -r '.state' "$WORK/cl2.json")" "template_issue"
 check "清单里点名了句子翻译凑不够" "$(jq -r '.summary | test("句子翻译")' "$WORK/cl2.json")" "true"
 check "后台首页的清单里有这门课" "$(A "$BASE/admin/checklists" | jq -r '[.checklists[].subject.code] | index("pecopy") != null')" "true"
 # 一键发布分批：造 6 个只有 1 道题的小组
